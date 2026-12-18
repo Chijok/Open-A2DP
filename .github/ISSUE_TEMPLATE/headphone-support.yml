@@ -1,0 +1,28 @@
+name: Headphone Support / Compatibility Report
+description: Report compatibility results or request codec support for a headphone model
+labels: ["hardware"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Headphone Model
+      placeholder: e.g. Sony WH-1000XM5, Redmi Buds 5
+    validations:
+      required: true
+  - type: textarea
+    id: codecs
+    attributes:
+      label: Discovered SEIDs & Codecs (from service.log)
+      description: Paste the "Discovered sink SEID=..." lines from %APPDATA%\OpenA2DP\service.log
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: features
+    attributes:
+      label: Working Features
+      options:
+        - label: Audio playback works
+        - label: Multipoint handoff works
+        - label: AVRCP Absolute Volume sync works
+        - label: Headset media buttons (Play/Pause) work

@@ -1,0 +1,10 @@
+[package]
+name = "a2dp-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+a2dp-ipc = { path = "../a2dp-ipc" }
+eframe = "0.31"
+serde_json.workspace = true

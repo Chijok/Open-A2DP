@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug in OpenA2DP driver, service, or UI
+labels: ["bug"]
+body:
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version
+      placeholder: e.g. Windows 11 24H2 x64 (Build 26100)
+    validations:
+      required: true
+  - type: input
+    id: headphones
+    attributes:
+      label: Bluetooth Headphones / Adapter
+      placeholder: e.g. Sennheiser ACCENTUM Plus / Intel AX210
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant service.log output
+      description: Paste the last ~40 lines from %APPDATA%\OpenA2DP\service.log
+      render: text

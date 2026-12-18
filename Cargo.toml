@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/a2dp-ipc",
+    "crates/a2dp-core",
+    "crates/a2dp-codecs",
+    "crates/a2dp-service",
+    "crates/a2dp-ui",
+]
+
+[workspace.package]
+version = "0.25.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"

@@ -1,0 +1,11 @@
+[package]
+name = "a2dp-codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+a2dp-ipc = { path = "../a2dp-ipc" }
+
+[build-dependencies]
+cc = "1.2"
