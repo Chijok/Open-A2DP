@@ -2,7 +2,8 @@
 <#
 .SYNOPSIS
     Compiles OpenA2dp.sys (KMDF 1.15 L2CAP Bluetooth Profile Driver),
-    generates OpenA2dp.cat, and signs with CN=OpenA2DP Test Driver.
+    generates OpenA2dp.cat, signs with CN=OpenA2DP Test Driver,
+    and stages it into the Windows Driver Store without hijacking all headphones.
 #>
 $ErrorActionPreference = 'Stop'
 $driverDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -112,5 +113,9 @@ Write-Host "[5/5] Signing OpenA2dp.sys and OpenA2dp.cat..." -ForegroundColor Cya
 if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
 
 Write-Host ""
-Write-Host "SUCCESS! Installing OpenA2dp.inf..." -ForegroundColor Green
-pnputil /add-driver "$infDest" /install
+Write-Host "SUCCESS! Staging OpenA2dp.inf into Windows Driver Store..." -ForegroundColor Green
+pnputil /add-driver "$infDest"
+
+Write-Host ""
+Write-Host "Driver staged (other SBC/AAC headphones stay on stock Microsoft A2DP)." -ForegroundColor Cyan
+Write-Host "Run .\scripts\manage_devices.ps1 to assign OpenA2DP to specific headphones." -ForegroundColor Yellow

@@ -1,10 +1,10 @@
-; OpenA2DP v0.8 — Proven KMDF 1.15 Bluetooth A2DP L2CAP Driver
+; OpenA2DP v0.26 — KMDF 1.15 Bluetooth A2DP L2CAP Driver (Per-Device Opt-In)
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = Bluetooth
 ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider    = %ManufacturerName%
-DriverVer   = 12/18/2026,0.23.0.0
+DriverVer   = 12/19/2026,0.26.0.0
 CatalogFile = OpenA2dp.cat
 PnpLockdown = 1
 
@@ -24,7 +24,10 @@ OpenA2dp.sys = 1,,
 %DeviceDesc% = OpenA2dp_Install, BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}
 
 [OpenA2dp_Install.NT]
-CopyFiles = Drivers_Dir
+CopyFiles    = Drivers_Dir
+; Lowest auto-rank so newly paired SBC/AAC headphones stay on Microsoft's stock A2DP driver.
+; Use scripts\manage_devices.ps1 to assign OpenA2DP to specific Hi-Res headphones.
+FeatureScore = 0xFF
 
 [Drivers_Dir]
 OpenA2dp.sys
