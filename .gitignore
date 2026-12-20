@@ -39,3 +39,5 @@ audio-driver/out/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+third_party/aosp_aptx/

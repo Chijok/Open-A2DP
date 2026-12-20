@@ -4,14 +4,14 @@
 
 OpenA2DP replaces Windows' stock Bluetooth A2DP sink driver **per selected headphone** with a clean-room KMDF L2CAP bridge (`OpenA2dp.sys`), a native WDM PortCls WaveRT audio endpoint (`OpenA2dpAudio.sys`), and a lightweight Rust background service (`a2dp-service`) — streaming Hi-Res Bluetooth codecs without virtual audio cables while leaving standard SBC/AAC earbuds on Microsoft's stock A2DP driver.
 
-> **Status: Open Beta (`v0.27.0-beta.1`)**  
-> Currently verified on **Windows 11 x64 (24H2 / 25H2 / 26H2, Germanium `26100+` servicing base)** with **Sennheiser ACCENTUM Plus** (`aptX HD @ 48 kHz`, Multipoint, AVRCP Absolute Volume & Media Keys). Requires **Test Signing Mode** for self-signed kernel drivers. **LDAC** and experimental **LHDC v5** are next on the roadmap.
+> **Status: Open Beta (`v0.28.1-open-beta`)**  
+> Currently verified on **Windows 11 x64 (24H2 / 25H2 / 26H2, Germanium `26100+` servicing base)** with **Sennheiser ACCENTUM Plus** (`aptX HD @ 48 kHz`, Multipoint, AVRCP Absolute Volume & Media Keys). Requires **Test Signing Mode** for self-signed kernel drivers. Uses a **100% Apache-2.0** codec stack (official Qualcomm AOSP `encoder_for_aptx` / `encoder_for_aptxhd`, Sony/AOSP `libldac`, and AOSP `embdrv/sbc` fallback). Experimental **LHDC v5** is next on the roadmap.
 
 ## Key Features
 
 - **Per-Device Driver Opt-In (`OpenA2DP Dashboard` & `manage_devices.ps1`)**: Assign OpenA2DP only to Hi-Res headphones (aptX / aptX HD / future LDAC) in one click while keeping SBC/AAC earbuds on Microsoft's stock `Microsoft Bluetooth A2dp Source` (`FeatureScore = 0xFF` prevents auto-hijacking newly paired devices).
 - **Native PortCls WaveRT Audio Endpoint (`OpenA2dpAudio.sys`)**: Exposes a real Windows audio output with hardware volume/mute topology (`KSNODETYPE_VOLUME` + `KSNODETYPE_MUTE`) — no VB-Cable or virtual audio routing required.
-- **Native aptX HD & aptX Streaming**: 48 kHz stereo encoding via `libfreeaptx` over AVDTP 1.3 (`OpenA2dp.sys` KMDF L2CAP transport).
+- **100% Apache-2.0 Hi-Res Codecs (aptX HD, aptX, LDAC)**: Official Qualcomm AOSP `encoder_for_aptxhd` / `encoder_for_aptx` and Sony/AOSP `libldac` statically linked into `a2dp-service` over AVDTP 1.3 (`OpenA2dp.sys` KMDF L2CAP transport).
 - **Bluetooth Multipoint Support**: On-demand `AVDTP_START` (`0x07`) / `AVDTP_SUSPEND` (`0x09`) releases the headset after 2 seconds of silence so phones and companion apps (e.g., Sennheiser Smart Control Plus) can switch audio or disconnect freely, with automatic AVDTP recovery when a headset closes or invalidates the stream.
 - **Bidirectional AVRCP 1.4+ Absolute Volume & Media Keys**: Syncs headphone volume with Windows volume and forwards Play/Pause/Next/Previous (`PASS THROUGH`) over L2CAP `PSM 0x0017`, with automatic background retry after power-on.
 - **Zero-Freeze Auto-Connect & Auto-Hide**: Polls Bluetooth ACL link state via `BluetoothGetDeviceInfo`, automatically activates the output on connect, hides it on disconnect, and auto-pauses active Windows playback when headphones power off.
@@ -24,7 +24,7 @@ Windows Apps -> WASAPI -> OpenA2dpAudio.sys (WDM PortCls WaveRT, \\.\OpenA2dpAud
                                 |
                                 v  (IOCTL_OPENA2DP_READ_PCM, 48 kHz 16-bit stereo)
                         a2dp-service (Rust)
-                          ├── Codec Encoder (aptX HD / aptX; LDAC & LHDC v5 planned)
+                          ├── Codec Encoder (AOSP aptX HD / aptX / LDAC; LHDC v5 planned)
                           ├── AVDTP 1.3 Signaling (PSM 0x0019) + RTP Media Transport
                           ├── AVRCP 1.4+ Absolute Volume & Media Keys (PSM 0x0017)
                           └── Windows Endpoint Auto-Show/Hide & Auto-Pause
@@ -40,11 +40,12 @@ Windows Apps -> WASAPI -> OpenA2dpAudio.sys (WDM PortCls WaveRT, \\.\OpenA2dpAud
 
 | Codec | Status | Notes |
 | --- | --- | --- |
-| **aptX HD** | Working (Beta) | 48 kHz stereo via `libfreeaptx` |
-| **aptX** | Working (Beta) | 48 kHz stereo via `libfreeaptx` |
-| **LDAC** | Planned (Next) | AOSP `libldac` (Apache-2.0) submodule already wired in `build.rs` |
+| **aptX HD** | Working (Beta) | 48 kHz stereo via AOSP `encoder_for_aptxhd` (Apache-2.0) |
+| **aptX** | Working (Beta) | 48 kHz stereo via AOSP `encoder_for_aptx` (Apache-2.0) |
+| **LDAC** | Beta (New) | 44.1 / 48 / 88.2 / 96 kHz via AOSP `libldac` (Apache-2.0, up to 990 kbps) |
 | **LHDC v5** | Planned (Experimental) | Open AOSP LHDC v5 encoder |
-| **SBC / AAC** | Handled by Windows | Keep SBC/AAC headphones on stock `Microsoft Bluetooth A2dp Source` |
+| **SBC** | Working (Fallback) | AOSP `embdrv/sbc` (Apache-2.0, up to 345 kbps bitpool 53) — instant audio fallback if Hi-Res fails |
+| **AAC** | Handled by Windows | Keep AAC-only earbuds on stock `Microsoft Bluetooth A2dp Source` |
 
 **Tested Hardware:**
 - **Sennheiser ACCENTUM Plus** — aptX HD @ 48 kHz, Multipoint, AVRCP Absolute Volume + Media Keys, Smart Control Plus.
@@ -62,8 +63,9 @@ Help expand hardware testing by opening a **Headphone Support** issue with your 
 Clone with submodules:
 
 ```powershell
-git clone --recursive https://github.com/<your-username>/Open-A2DP.git
+git clone --recursive https://github.com/Chijok/Open-A2DP.git
 cd Open-A2DP
+powershell -ExecutionPolicy Bypass -File .\scripts\fetch_aosp_aptx.ps1
 ```
 
 ## Build & Install
@@ -110,7 +112,7 @@ Get-Content "$env:APPDATA\OpenA2DP\service.log" -Tail 50
 
 ## Roadmap
 
-- [ ] **LDAC** encoder integration (`libldac` FFI + RTP framing + ABR)
+- [x] **LDAC** encoder integration (`libldac` FFI + RTP framing; ABR tuning ongoing)
 - [ ] **LHDC v5** experimental encoder support
 - [ ] Broader headphone compatibility testing across Qualcomm / Sony / MediaTek chipsets
 - [ ] System tray quick-switcher & codec indicator
@@ -120,4 +122,4 @@ Get-Content "$env:APPDATA\OpenA2DP\service.log" -Tail 50
 
 OpenA2DP's original source code (`driver/`, `audio-driver/`, `crates/`, `scripts/`) is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
-Optional third-party codec libraries (such as `libfreeaptx`, licensed under LGPL-2.1-or-later, and AOSP `libldac`, licensed under Apache-2.0) remain subject to their respective licenses.
+All third-party codec libraries used by OpenA2DP (Qualcomm AOSP `encoder_for_aptx` / `encoder_for_aptxhd` and Sony/AOSP `libldac`) are licensed under the **Apache License 2.0**, enabling clean single-binary distribution.

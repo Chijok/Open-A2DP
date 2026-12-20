@@ -1,11 +1,15 @@
 OpenA2DP
-Copyright 2026 OpenA2DP Contributors
+Copyright 2026 Chijok and OpenA2DP Contributors
 
 This product includes clean-room original software developed for the OpenA2DP
 project under the Apache License, Version 2.0.
 
-Third-Party Components:
-- libfreeaptx (optional aptX / aptX HD encoder backend) is licensed under
-  LGPL-2.1-or-later and remains subject to its original license terms.
+Third-Party Components (Apache-2.0 / MIT):
+- Qualcomm AOSP encoder_for_aptx, encoder_for_aptxhd, and AOSP embdrv/sbc
+  (https://android.googlesource.com/platform/packages/modules/Bluetooth)
+  Licensed under the Apache License, Version 2.0.
+- Sony / AOSP libldac (via third_party/ldacBT)
+  (https://android.googlesource.com/platform/external/libldac)
+  Licensed under the Apache License, Version 2.0.
 - Rust crate dependencies (serde, serde_json, thiserror, tracing, windows-sys,
-  etc.) remain subject to their respective MIT / Apache-2.0 licenses.
+  eframe/egui, etc.) remain subject to their respective MIT / Apache-2.0 licenses.

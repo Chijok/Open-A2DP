@@ -13,6 +13,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Fetch Apache-2.0 AOSP aptX / aptX HD / SBC encoders
+        shell: pwsh
+        run: ./scripts/fetch_aosp_aptx.ps1
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
       - name: Cargo cache

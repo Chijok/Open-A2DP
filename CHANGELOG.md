@@ -2,6 +2,23 @@
 
 All notable changes to OpenA2DP will be documented in this file.
 
+## [0.28.1-beta.1] - 2026-12-20 (Open Beta)
+
+### Added
+- **Official AOSP SBC Fallback Encoder (`Apache-2.0`)**: Added `system/embdrv/sbc/encoder` to `scripts/fetch_aosp_aptx.ps1`, thin C wrapper `crates/a2dp-codecs/csrc/aosp_sbc_wrapper.c`, `AospSbcEncoder` (bitpool 53, 5 frames/RTP packet, 1-byte SBC Media Payload Header), and SBC RTP framing in `audio_stream.rs` so any headphone gets audio immediately even if aptX HD / LDAC negotiation fails.
+
+## [0.28.0-beta.1] - 2026-12-20 (Open Beta)
+
+Pure Apache-2.0 codec stack milestone (removes LGPL `libfreeaptx` dependency to enable clean single-binary releases and installers).
+
+### Added
+- **Official Qualcomm AOSP aptX & aptX HD Encoders (`Apache-2.0`)**: Replaced `libfreeaptx` with `encoder_for_aptx` and `encoder_for_aptxhd` from AOSP `platform/packages/modules/Bluetooth`, fetched via lightweight sparse-checkout script `scripts/fetch_aosp_aptx.ps1`.
+- **Official Sony / AOSP `libldac` Encoder (`Apache-2.0`)**: Wired `libldac` FFI (`ldacBT_init_handle_encode` / `ldacBT_encode`) with 128-sample LSU buffering, 1-byte LDAC A2DP Media Payload Header (`frame_num`), and multi-packet RTP framing in `AudioStreamer`.
+- **Automatic MSVC Symbol Isolation in `a2dp-codecs/build.rs`**: Auto-prefixes shared internal C symbols between `encoder_for_aptx` and `encoder_for_aptxhd` so both link statically into a single Windows binary with zero `LNK2005` conflicts.
+
+### Changed
+- Updated `NOTICE`, `README.md`, and `.github/workflows/ci.yml` for the 100% Apache-2.0 codec stack and `Chijok/Open-A2DP` repository URLs.
+
 ## [0.27.0-beta.1] - 2026-12-19 (Open Beta)
 
 First public Open Beta for Windows 11 x64 (`24H2 / 25H2 / 26H2`, Germanium `26100+` base).

@@ -16,10 +16,57 @@ use crate::endpoint_name::get_endpoint_volume;
 use crate::ioctl::{AudioCaptureHandle, KernelDriverHandle};
 
 const CHUNK_STEREO_FRAMES: usize = 480;
-const CHUNK_SAMPLES: usize = CHUNK_STEREO_FRAMES * 2;
-const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
+/// 108 aptX HD blocks * 4 stereo frames = 432 frames (9.0 ms @ 48 kHz) -> 648 B + 12 B RTP = 660 B/pkt.
+/// Fits inside a single Bluetooth 2-DH5 (679 B) baseband packet, preventing 2-packet fragmentation
+/// and micro-crackles when 2.4 GHz Wi-Fi or Multipoint drops the link from 3-EDR to 2-EDR.
+const APTX_HD_CHUNK_STEREO_FRAMES: usize = 432;
 const IDLE_SUSPEND_SECS: u64 = 2;
 const MAX_START_REJECTS_BEFORE_RECONF: u32 = 4;
+
+#[cfg(windows)]
+struct HighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self { active: ok }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn boost_audio_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn boost_audio_thread_priority() {}
 
 pub struct AudioStreamer {
     stop_flag: Arc<AtomicBool>,
@@ -152,8 +199,9 @@ impl AudioStreamer {
         })?;
 
         info!(
-            "AudioStreamer ready on \\\\.\\OpenA2dpAudio (48 kHz stereo) -> {} (media=0x{:X}, sig=0x{:X}, SEID={}, Multipoint on-demand)",
+            "AudioStreamer ready on \\\\.\\OpenA2dpAudio (48 kHz stereo) -> {} [{}] (media=0x{:X}, sig=0x{:X}, SEID={}, Multipoint on-demand)",
             codec.display_name(),
+            encoder.backend_name(),
             media_handle,
             signaling_handle,
             acp_seid
@@ -169,8 +217,19 @@ impl AudioStreamer {
         let reconf_tx = Arc::clone(&needs_reconfigure);
 
         let worker = thread::spawn(move || {
-            let mut accum: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 2);
-            let mut encoded: Vec<u8> = Vec::with_capacity(1024);
+            boost_audio_thread_priority();
+            #[cfg(windows)]
+            let _timer_guard = HighResTimerGuard::acquire();
+
+            let chunk_stereo_frames: usize = match codec {
+                Codec::AptXhd => APTX_HD_CHUNK_STEREO_FRAMES,
+                _ => CHUNK_STEREO_FRAMES,
+            };
+            let chunk_samples = chunk_stereo_frames * 2;
+            let chunk_bytes = chunk_samples * 2;
+
+            let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
+            let mut encoded_packets: Vec<Vec<u8>> = Vec::with_capacity(4);
             let mut rtp = RtpPacketizer::new(0x0000_0001, 96);
             let mut packets_sent: u64 = 0;
             let mut sw_gain: f32 = 1.0;
@@ -181,8 +240,14 @@ impl AudioStreamer {
             let mut consecutive_start_rejects: u32 = 0;
 
             while !stop_tx.load(Ordering::Relaxed) {
-                // Periodically drain & ACK incoming AVDTP commands (DELAYREPORT / SUSPEND / CLOSE)
-                if last_sig_poll.elapsed() >= Duration::from_millis(400) {
+                // Poll incoming AVDTP commands (DELAYREPORT / SUSPEND / CLOSE).
+                // Use a wider interval while actively streaming so signaling IOCTLs don't add jitter.
+                let sig_poll_interval = if avdtp_started {
+                    Duration::from_millis(1500)
+                } else {
+                    Duration::from_millis(400)
+                };
+                if last_sig_poll.elapsed() >= sig_poll_interval {
                     last_sig_poll = Instant::now();
                     let mut st = IncomingSignalState::default();
                     drain_incoming_avdtp(&driver, signaling_handle, &mut st);
@@ -197,7 +262,7 @@ impl AudioStreamer {
                     }
                 }
 
-                match audio_capture.read_pcm(CHUNK_BYTES as u32, 50) {
+                match audio_capture.read_pcm(chunk_bytes as u32, 50) {
                     Ok((pcm_bytes, running)) => {
                         let has_signal = running && !pcm_bytes.is_empty() && pcm_bytes
                             .chunks_exact(2)
@@ -269,8 +334,8 @@ impl AudioStreamer {
                         for pair in pcm_bytes.chunks_exact(2) {
                             accum.push(i16::from_le_bytes([pair[0], pair[1]]));
                         }
-                        while accum.len() >= CHUNK_SAMPLES {
-                            let mut pcm_block: Vec<i16> = accum.drain(..CHUNK_SAMPLES).collect();
+                        while accum.len() >= chunk_samples {
+                            let mut pcm_block: Vec<i16> = accum.drain(..chunk_samples).collect();
 
                             if !avrcp_hw_volume.load(Ordering::Relaxed) {
                                 if packets_sent % 10 == 0 {
@@ -285,12 +350,27 @@ impl AudioStreamer {
                                 }
                             }
 
-                            encoded.clear();
-                            if let Ok(bytes) = encoder.encode_pcm_i16(&pcm_block, &mut encoded) {
-                                if bytes > 0 {
+                            encoded_packets.clear();
+                            if let Ok(()) = encoder.encode_packets_i16(&pcm_block, &mut encoded_packets) {
+                                let ldac_frame_samples: u32 = match sample_rate {
+                                    SamplingFrequency::Khz88_2 | SamplingFrequency::Khz96 => 256,
+                                    _ => 128,
+                                };
+                                for payload in &encoded_packets {
+                                    if payload.is_empty() {
+                                        continue;
+                                    }
                                     let packet = match codec {
-                                        Codec::AptX => encoded.clone(),
-                                        _ => rtp.build_packet(CHUNK_STEREO_FRAMES as u32, &encoded),
+                                        Codec::AptX => payload.clone(),
+                                        Codec::LDAC => {
+                                            let frames = ((payload[0] & 0x0F) as u32).max(1);
+                                            rtp.build_packet(frames * ldac_frame_samples, payload)
+                                        }
+                                        Codec::SBC => {
+                                            let frames = ((payload[0] & 0x0F) as u32).max(1);
+                                            rtp.build_packet(frames * 128, payload)
+                                        }
+                                        _ => rtp.build_packet(chunk_stereo_frames as u32, payload),
                                     };
                                     if let Err(e) = driver.send_l2cap(media_handle, &packet) {
                                         warn!("L2CAP media send failed (device disconnected?): {e}");

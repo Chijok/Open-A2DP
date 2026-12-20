@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use a2dp_codecs::{create_encoder, linked_native_backends, AudioEncoder, EncoderConfig};
+use a2dp_codecs::{create_encoder, has_native_encoder, linked_native_backends, AudioEncoder, EncoderConfig};
 use a2dp_core::rtp::RtpPacketizer;
 use a2dp_ipc::{ApplySettingsRequest, ChannelMode, Codec, DeviceInfo, SamplingFrequency};
 use tracing::{info, warn};
@@ -19,16 +19,16 @@ use crate::endpoint_name::{activate_endpoint_for_device, hide_endpoint};
 use crate::ioctl::{enumerate_driver_paths, KernelDriverHandle};
 
 fn has_real_encoder(codec: Codec) -> bool {
-    matches!(codec, Codec::AptXhd | Codec::AptX)
+    has_native_encoder(codec)
 }
 
 fn pick_best_codec(supports: &[Codec]) -> Codec {
     const PRIORITY: [Codec; 5] = [
+        Codec::LDAC,
         Codec::AptXhd,
         Codec::AptX,
-        Codec::LDAC,
-        Codec::AAC,
         Codec::SBC,
+        Codec::AAC,
     ];
     for c in PRIORITY {
         if supports.contains(&c) {
