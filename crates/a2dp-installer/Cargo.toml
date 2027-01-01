@@ -1,0 +1,12 @@
+[package]
+name = "a2dp-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "a2dp-installer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"

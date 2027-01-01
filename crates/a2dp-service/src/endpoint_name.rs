@@ -1,6 +1,7 @@
 //! Manages the Windows "OpenA2DP Audio" Core Audio endpoint:
 //!   - Auto-hide (disable) when Bluetooth headphones are physically disconnected
 //!   - Auto-show (enable), rename to active headphones' name, set Headphones icon & default output
+//!   - Auto-switch Windows endpoint sample rate (44.1 / 48 / 88.2 / 96 kHz) via IPolicyConfig::SetDeviceFormat
 //!   - Read/write Windows endpoint volume & mute via IAudioEndpointVolume
 
 #[cfg(windows)]
@@ -44,6 +45,33 @@ mod win_impl {
         data3: 0x4546,
         data4: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
     };
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID {
+        data1: 0x00000003,
+        data2: 0x0000,
+        data3: 0x0010,
+        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+    };
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatExtensible {
+        format: WaveFormatEx,
+        w_valid_bits_per_sample: u16,
+        dw_channel_mask: u32,
+        sub_format: GUID,
+    }
 
     #[repr(C)]
     struct PropertyKey {
@@ -329,6 +357,129 @@ mod win_impl {
         }
     }
 
+    /// Switches the active Windows "OpenA2DP Audio" endpoint format to `sample_rate_hz`
+    /// (44100 / 48000 / 88200 / 96000 Hz, 16-bit stereo) so WASAPI Shared Mode matches
+    /// the Bluetooth codec rate 1:1 with zero resampling.
+    pub fn set_endpoint_sample_rate(sample_rate_hz: u32) -> bool {
+        if !matches!(sample_rate_hz, 44_100 | 48_000 | 88_200 | 96_000) {
+            return false;
+        }
+        with_opena2dp_endpoint(DEVICE_STATE_ACTIVE, |_device, id_ptr| unsafe {
+            let mut policy: *mut c_void = ptr::null_mut();
+            if CoCreateInstance(
+                &CLSID_POLICY_CONFIG,
+                ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IPOLICY_CONFIG,
+                &mut policy,
+            ) < 0
+                || policy.is_null()
+            {
+                return false;
+            }
+
+            let vtbl = *(policy as *const *const *const c_void);
+            // IPolicyConfig vtable: 3 = GetMixFormat, 4 = GetDeviceFormat, 6 = SetDeviceFormat
+            let get_mix_fmt: extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *mut *mut WaveFormatEx,
+            ) -> i32 = std::mem::transmute(*vtbl.add(3));
+            let get_dev_fmt: extern "system" fn(
+                *mut c_void,
+                *const u16,
+                i32,
+                *mut *mut WaveFormatEx,
+            ) -> i32 = std::mem::transmute(*vtbl.add(4));
+            let set_dev_fmt: extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *const WaveFormatEx,
+                *const WaveFormatEx,
+            ) -> i32 = std::mem::transmute(*vtbl.add(6));
+
+            let mut cur_dev_fmt: *mut WaveFormatEx = ptr::null_mut();
+            let got_dev = get_dev_fmt(policy, id_ptr, 0, &mut cur_dev_fmt) >= 0 && !cur_dev_fmt.is_null();
+            if got_dev {
+                let cur_rate = ptr::addr_of!((*cur_dev_fmt).n_samples_per_sec).read_unaligned();
+                if cur_rate == sample_rate_hz {
+                    CoTaskMemFree(cur_dev_fmt as *const c_void);
+                    com_release(policy);
+                    return true;
+                }
+                let blk = ptr::addr_of!((*cur_dev_fmt).n_block_align).read_unaligned() as u32;
+                ptr::addr_of_mut!((*cur_dev_fmt).n_samples_per_sec).write_unaligned(sample_rate_hz);
+                ptr::addr_of_mut!((*cur_dev_fmt).n_avg_bytes_per_sec)
+                    .write_unaligned(sample_rate_hz.saturating_mul(blk.max(4)));
+            }
+
+            let mut cur_mix_fmt: *mut WaveFormatEx = ptr::null_mut();
+            let got_mix = get_mix_fmt(policy, id_ptr, &mut cur_mix_fmt) >= 0 && !cur_mix_fmt.is_null();
+            if got_mix {
+                let blk = ptr::addr_of!((*cur_mix_fmt).n_block_align).read_unaligned() as u32;
+                ptr::addr_of_mut!((*cur_mix_fmt).n_samples_per_sec).write_unaligned(sample_rate_hz);
+                ptr::addr_of_mut!((*cur_mix_fmt).n_avg_bytes_per_sec)
+                    .write_unaligned(sample_rate_hz.saturating_mul(blk.max(8)));
+            }
+
+            let fallback_dev = WaveFormatEx {
+                w_format_tag: 1, // WAVE_FORMAT_PCM
+                n_channels: 2,
+                n_samples_per_sec: sample_rate_hz,
+                n_avg_bytes_per_sec: sample_rate_hz * 4,
+                n_block_align: 4,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let fallback_mix = WaveFormatExtensible {
+                format: WaveFormatEx {
+                    w_format_tag: 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
+                    n_channels: 2,
+                    n_samples_per_sec: sample_rate_hz,
+                    n_avg_bytes_per_sec: sample_rate_hz * 8,
+                    n_block_align: 8,
+                    w_bits_per_sample: 32,
+                    cb_size: 22,
+                },
+                w_valid_bits_per_sample: 32,
+                dw_channel_mask: 0x3, // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+                sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            };
+
+            let dev_ptr: *const WaveFormatEx = if got_dev { cur_dev_fmt } else { &fallback_dev };
+            let mix_ptr: *const WaveFormatEx = if got_mix {
+                cur_mix_fmt
+            } else {
+                &fallback_mix as *const WaveFormatExtensible as *const WaveFormatEx
+            };
+
+            let hr = set_dev_fmt(policy, id_ptr, dev_ptr, mix_ptr);
+            if got_dev {
+                CoTaskMemFree(cur_dev_fmt as *const c_void);
+            }
+            if got_mix {
+                CoTaskMemFree(cur_mix_fmt as *const c_void);
+            }
+            com_release(policy);
+
+            if hr >= 0 {
+                info!(
+                    "Switched Windows endpoint format to {} Hz (native 1:1 passthrough)",
+                    sample_rate_hz
+                );
+                true
+            } else {
+                warn!(
+                    "Could not switch Windows endpoint format to {} Hz (HRESULT=0x{:08X} — update OpenA2dpAudio.sys for native rate; using resampler fallback)",
+                    sample_rate_hz,
+                    hr as u32
+                );
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
     /// Shows (enables) the Windows audio endpoint, renames it to the headphones' Bluetooth name,
     /// sets the built-in Windows Headphones icon, and selects it as the active default output.
     pub fn activate_endpoint_for_device(device_name: &str) {
@@ -408,7 +559,6 @@ mod win_impl {
                 };
                 let _ = set_prop(policy, id_ptr, 0, &PKEY_DEVICE_CLASS_ICON_PATH, &icon_pv);
 
-                // Attempt to strip Windows "2- " numbering prefix on interface friendly name
                 let mut iface_w: Vec<u16> = "OpenA2DP Audio\0".encode_utf16().collect();
                 let iface_pv = PropVariant {
                     vt: VT_LPWSTR,
@@ -548,7 +698,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    activate_endpoint_for_device, get_endpoint_volume, hide_endpoint, set_endpoint_volume,
+    activate_endpoint_for_device, get_endpoint_volume, hide_endpoint, set_endpoint_sample_rate,
+    set_endpoint_volume,
 };
 
 #[cfg(not(windows))]
@@ -559,3 +710,5 @@ pub fn hide_endpoint() {}
 pub fn get_endpoint_volume() -> Option<(f32, bool)> { None }
 #[cfg(not(windows))]
 pub fn set_endpoint_volume(_scalar: f32, _mute: bool) -> bool { false }
+#[cfg(not(windows))]
+pub fn set_endpoint_sample_rate(_sample_rate_hz: u32) -> bool { false }

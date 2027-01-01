@@ -1,17 +1,19 @@
 //! Per-device Windows Bluetooth A2DP driver manager for OpenA2DP Dashboard.
 //! Lists all paired A2DP headphones across Bluetooth & MEDIA classes (both OpenA2DP and Microsoft A2dp Source)
+//! using native Win32 cfgmgr32.dll (< 5 ms, zero PowerShell startup delay)
 //! and switches an individual headphone via elevated Win32 DiInstallDevice + AVRCP Transport toggle.
 
-use serde::Deserialize;
 use std::process::Command;
 
+#[cfg(windows)]
+use std::collections::HashMap;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PnpA2dpDevice {
     pub name: String,
     pub instance_id: String,
@@ -23,112 +25,382 @@ pub struct PnpA2dpDevice {
 }
 
 #[cfg(windows)]
-fn encode_ps_utf16le_base64(script: &str) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for u in script.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
+mod cfgmgr32_ffi {
+    use std::ptr::null_mut;
+
+    pub const CR_SUCCESS: u32 = 0;
+    pub const CR_BUFFER_SMALL: u32 = 0x0000_001A;
+    pub const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x0000_0001;
+    pub const CM_LOCATE_DEVNODE_PHANTOM: u32 = 0x0000_0001;
+    pub const DN_HAS_PROBLEM: u32 = 0x0000_0400;
+    pub const CM_PROB_DISABLED: u32 = 22;
+    pub const CONFIGFLAG_DISABLED: u32 = 0x0000_0001;
+    pub const DEVPROP_TYPE_UINT32: u32 = 0x0000_0007;
+    pub const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub struct Guid {
+        pub data1: u32,
+        pub data2: u16,
+        pub data3: u16,
+        pub data4: [u8; 8],
     }
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub struct DevPropKey {
+        pub fmtid: Guid,
+        pub pid: u32,
     }
-    out
+
+    // {A45C254E-DF1C-4EFD-8020-67D146A850E0}
+    const GUID_DEVPROP_DEVICE: Guid = Guid {
+        data1: 0xA45C_254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    };
+
+    // {A8B865DD-2E3D-4094-AD97-E593A70C75D6}
+    const GUID_DEVPROP_DRIVER: Guid = Guid {
+        data1: 0xA8B8_65DD,
+        data2: 0x2E3D,
+        data3: 0x4094,
+        data4: [0xAD, 0x97, 0xE5, 0x93, 0xA7, 0x0C, 0x75, 0xD6],
+    };
+
+    pub const DEVPKEY_DEVICE_DEVICE_DESC: DevPropKey = DevPropKey {
+        fmtid: GUID_DEVPROP_DEVICE,
+        pid: 2,
+    };
+    pub const DEVPKEY_DEVICE_CONFIG_FLAGS: DevPropKey = DevPropKey {
+        fmtid: GUID_DEVPROP_DEVICE,
+        pid: 12,
+    };
+    pub const DEVPKEY_DEVICE_FRIENDLY_NAME: DevPropKey = DevPropKey {
+        fmtid: GUID_DEVPROP_DEVICE,
+        pid: 14,
+    };
+    pub const DEVPKEY_DEVICE_DRIVER_VERSION: DevPropKey = DevPropKey {
+        fmtid: GUID_DEVPROP_DRIVER,
+        pid: 3,
+    };
+    pub const DEVPKEY_DEVICE_DRIVER_PROVIDER: DevPropKey = DevPropKey {
+        fmtid: GUID_DEVPROP_DRIVER,
+        pid: 9,
+    };
+
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Get_Device_ID_List_SizeW(
+            pul_len: *mut u32,
+            psz_filter: *const u16,
+            ul_flags: u32,
+        ) -> u32;
+        fn CM_Get_Device_ID_ListW(
+            psz_filter: *const u16,
+            buffer: *mut u16,
+            buffer_len: u32,
+            ul_flags: u32,
+        ) -> u32;
+        fn CM_Locate_DevNodeW(
+            pdn_dev_inst: *mut u32,
+            p_device_id: *const u16,
+            ul_flags: u32,
+        ) -> u32;
+        fn CM_Get_DevNode_PropertyW(
+            dn_dev_inst: u32,
+            property_key: *const DevPropKey,
+            property_type: *mut u32,
+            property_buffer: *mut u8,
+            property_buffer_size: *mut u32,
+            ul_flags: u32,
+        ) -> u32;
+        fn CM_Get_DevNode_Status(
+            pul_status: *mut u32,
+            pul_problem_number: *mut u32,
+            dn_dev_inst: u32,
+            ul_flags: u32,
+        ) -> u32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Enumerates all PnP device instance IDs under the given enumerator (present + phantom).
+    pub fn list_enumerator_device_ids(enumerator: &str) -> Result<Vec<String>, String> {
+        let filter_w = to_wide_null(enumerator);
+        let mut len: u32 = 0;
+        let cr = unsafe {
+            CM_Get_Device_ID_List_SizeW(
+                &mut len,
+                filter_w.as_ptr(),
+                CM_GETIDLIST_FILTER_ENUMERATOR,
+            )
+        };
+        if cr != CR_SUCCESS {
+            return Err(format!("CM_Get_Device_ID_List_SizeW failed (CR={cr:#x})"));
+        }
+        if len <= 1 {
+            return Ok(Vec::new());
+        }
+
+        let mut buf = vec![0u16; len as usize];
+        let cr = unsafe {
+            CM_Get_Device_ID_ListW(
+                filter_w.as_ptr(),
+                buf.as_mut_ptr(),
+                len,
+                CM_GETIDLIST_FILTER_ENUMERATOR,
+            )
+        };
+        if cr != CR_SUCCESS {
+            return Err(format!("CM_Get_Device_ID_ListW failed (CR={cr:#x})"));
+        }
+
+        let mut ids = Vec::new();
+        let mut start = 0usize;
+        while start < buf.len() {
+            if buf[start] == 0 {
+                break;
+            }
+            let mut end = start;
+            while end < buf.len() && buf[end] != 0 {
+                end += 1;
+            }
+            ids.push(String::from_utf16_lossy(&buf[start..end]));
+            start = end + 1;
+        }
+        Ok(ids)
+    }
+
+    pub fn locate_devnode(instance_id: &str) -> Option<u32> {
+        let id_w = to_wide_null(instance_id);
+        let mut devinst: u32 = 0;
+        let cr = unsafe {
+            CM_Locate_DevNodeW(&mut devinst, id_w.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM)
+        };
+        if cr == CR_SUCCESS {
+            Some(devinst)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_devnode_string_prop(devinst: u32, key: &DevPropKey) -> Option<String> {
+        let mut prop_type: u32 = 0;
+        let mut size_bytes: u32 = 0;
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(
+                devinst,
+                key,
+                &mut prop_type,
+                null_mut(),
+                &mut size_bytes,
+                0,
+            )
+        };
+        if (cr != CR_BUFFER_SMALL && cr != CR_SUCCESS) || size_bytes == 0 {
+            return None;
+        }
+
+        let mut buf = vec![0u16; (size_bytes as usize + 1) / 2];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(
+                devinst,
+                key,
+                &mut prop_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual_bytes,
+                0,
+            )
+        };
+        if cr != CR_SUCCESS || prop_type != DEVPROP_TYPE_STRING {
+            return None;
+        }
+
+        let u16_len = (actual_bytes as usize / 2).min(buf.len());
+        let slice = &buf[..u16_len];
+        let trimmed_len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let s = String::from_utf16_lossy(&slice[..trimmed_len])
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    pub fn get_devnode_u32_prop(devinst: u32, key: &DevPropKey) -> Option<u32> {
+        let mut prop_type: u32 = 0;
+        let mut val: u32 = 0;
+        let mut size_bytes: u32 = std::mem::size_of::<u32>() as u32;
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(
+                devinst,
+                key,
+                &mut prop_type,
+                (&mut val as *mut u32) as *mut u8,
+                &mut size_bytes,
+                0,
+            )
+        };
+        if cr == CR_SUCCESS && prop_type == DEVPROP_TYPE_UINT32 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_devnode_display_name(devinst: u32) -> String {
+        get_devnode_string_prop(devinst, &DEVPKEY_DEVICE_FRIENDLY_NAME)
+            .or_else(|| get_devnode_string_prop(devinst, &DEVPKEY_DEVICE_DEVICE_DESC))
+            .unwrap_or_default()
+    }
+
+    pub fn is_devnode_disabled_or_error(devinst: u32) -> bool {
+        let mut status: u32 = 0;
+        let mut problem: u32 = 0;
+        let cr = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) };
+        if cr == CR_SUCCESS {
+            if problem == CM_PROB_DISABLED || (status & DN_HAS_PROBLEM) != 0 {
+                return true;
+            }
+        }
+        if let Some(flags) = get_devnode_u32_prop(devinst, &DEVPKEY_DEVICE_CONFIG_FLAGS) {
+            if (flags & CONFIGFLAG_DISABLED) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(windows)]
+fn extract_bt_mac(instance_id: &str) -> String {
+    let bytes = instance_id.as_bytes();
+    // Match ([0-9A-Fa-f]{12})_ first
+    if bytes.len() >= 13 {
+        for i in 0..=(bytes.len() - 13) {
+            if bytes[i + 12] == b'_'
+                && bytes[i..i + 12].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                return instance_id[i..i + 12].to_ascii_lowercase();
+            }
+        }
+    }
+    // Fallback: trailing 12 hex digits ([0-9A-Fa-f]{12})$
+    if bytes.len() >= 12 {
+        let start = bytes.len() - 12;
+        if bytes[start..].iter().all(|b| b.is_ascii_hexdigit()) {
+            return instance_id[start..].to_ascii_lowercase();
+        }
+    }
+    String::new()
 }
 
 #[cfg(windows)]
 pub fn list_pnp_a2dp_devices() -> Result<Vec<PnpA2dpDevice>, String> {
-    let ps = r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'SilentlyContinue'
-$allBt = @(Get-PnpDevice -Class Bluetooth)
-# Query across BOTH Bluetooth and MEDIA classes because Microsoft Bluetooth A2dp Source lives in MEDIA!
-$devs = @(Get-PnpDevice | Where-Object { $_.InstanceId -like 'BTHENUM\{0000110B-*' })
-$out = @()
-foreach ($d in $devs) {
-    $provider = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider').Data
-    $version = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion').Data
+    use cfgmgr32_ffi::*;
 
-    $mac = ''
-    if ($d.InstanceId -match '([0-9A-Fa-f]{12})_') { $mac = $matches[1].ToLower() }
-    elseif ($d.InstanceId -match '([0-9A-Fa-f]{12})$') { $mac = $matches[1].ToLower() }
+    let all_ids = list_enumerator_device_ids("BTHENUM")?;
 
-    $btName = $d.FriendlyName
-    if ($mac) {
-        $rootBt = $allBt | Where-Object { $_.InstanceId -like "BTHENUM\DEV_$($mac.ToUpper())*" } | Select-Object -First 1
-        if ($rootBt -and $rootBt.FriendlyName) { $btName = $rootBt.FriendlyName }
-    }
+    let mut root_names: HashMap<String, String> = HashMap::new();
+    let mut avrcp_nodes: Vec<(String, u32)> = Vec::new();
+    let mut a2dp_ids: Vec<String> = Vec::new();
 
-    $avrcp = @()
-    if ($mac) {
-        $avrcp = @($allBt | Where-Object {
-            ($_.InstanceId -like 'BTHENUM\{0000110C-*' -or $_.InstanceId -like 'BTHENUM\{0000110E-*') -and
-            ($_.InstanceId -like "*$($mac.ToUpper())*")
-        })
-    }
-    $avrcpState = if ($avrcp.Count -eq 0) { 'N/A' } elseif ($avrcp | Where-Object { $_.Status -eq 'Error' -or $_.Problem -eq 'CM_PROB_DISABLED' }) { 'OpenA2DP AVRCP' } else { 'Windows AVRCP' }
-    $isOpen = ($provider -eq 'OpenA2DP Project') -or ($d.FriendlyName -like '*OpenA2DP*')
-    $provStr = if ($provider) { [string]$provider } elseif ($isOpen) { 'OpenA2DP Project' } else { 'Microsoft' }
-
-    $out += [PSCustomObject]@{
-        name        = [string]$btName
-        instance_id = [string]$d.InstanceId
-        bt_mac      = [string]$mac
-        provider    = $provStr
-        version     = [string]$version
-        is_opena2dp = [bool]$isOpen
-        avrcp_state = [string]$avrcpState
-    }
-}
-if ($out.Count -eq 0) {
-    Write-Output '[]'
-} elseif ($out.Count -eq 1) {
-    Write-Output ('[' + ($out[0] | ConvertTo-Json -Depth 3 -Compress) + ']')
-} else {
-    Write-Output ($out | ConvertTo-Json -Depth 3 -Compress)
-}
-"#;
-
-    let encoded = encode_ps_utf16le_base64(ps);
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            &encoded,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to query PnP devices: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let json_slice = match stdout.find('[') {
-        Some(idx) => &stdout[idx..],
-        None => {
-            if stdout.is_empty() {
-                return Ok(Vec::new());
+    for id in all_ids {
+        let id_up = id.to_ascii_uppercase();
+        if id_up.starts_with("BTHENUM\\{0000110B-") {
+            a2dp_ids.push(id);
+        } else if let Some(rest) = id_up.strip_prefix("BTHENUM\\DEV_") {
+            if rest.len() >= 12 && rest.as_bytes()[..12].iter().all(|b| b.is_ascii_hexdigit()) {
+                let mac_up = rest[..12].to_string();
+                if !root_names.contains_key(&mac_up) {
+                    if let Some(devinst) = locate_devnode(&id) {
+                        let name = get_devnode_display_name(devinst);
+                        if !name.is_empty() {
+                            root_names.insert(mac_up, name);
+                        }
+                    }
+                }
             }
-            return Err(format!("Unexpected PnP output: {}", &stdout[..stdout.len().min(120)]));
+        } else if id_up.starts_with("BTHENUM\\{0000110C-")
+            || id_up.starts_with("BTHENUM\\{0000110E-")
+        {
+            if let Some(devinst) = locate_devnode(&id) {
+                avrcp_nodes.push((id_up, devinst));
+            }
         }
-    };
-    serde_json::from_str::<Vec<PnpA2dpDevice>>(json_slice)
-        .map_err(|e| format!("Failed to parse PnP JSON: {e}"))
+    }
+
+    let mut out = Vec::with_capacity(a2dp_ids.len());
+    for instance_id in a2dp_ids {
+        let Some(devinst) = locate_devnode(&instance_id) else {
+            continue;
+        };
+
+        let provider_raw =
+            get_devnode_string_prop(devinst, &DEVPKEY_DEVICE_DRIVER_PROVIDER).unwrap_or_default();
+        let version =
+            get_devnode_string_prop(devinst, &DEVPKEY_DEVICE_DRIVER_VERSION).unwrap_or_default();
+        let own_name = get_devnode_display_name(devinst);
+
+        let bt_mac = extract_bt_mac(&instance_id);
+        let mac_up = bt_mac.to_ascii_uppercase();
+
+        let bt_name = if !mac_up.is_empty() {
+            root_names
+                .get(&mac_up)
+                .cloned()
+                .unwrap_or_else(|| own_name.clone())
+        } else {
+            own_name.clone()
+        };
+
+        let avrcp_state = if mac_up.is_empty() {
+            "N/A".to_string()
+        } else {
+            let matching: Vec<u32> = avrcp_nodes
+                .iter()
+                .filter(|(id_up, _)| id_up.contains(&mac_up))
+                .map(|(_, dev)| *dev)
+                .collect();
+            if matching.is_empty() {
+                "N/A".to_string()
+            } else if matching.iter().any(|&dev| is_devnode_disabled_or_error(dev)) {
+                "OpenA2DP AVRCP".to_string()
+            } else {
+                "Windows AVRCP".to_string()
+            }
+        };
+
+        let is_opena2dp = provider_raw.eq_ignore_ascii_case("OpenA2DP Project")
+            || own_name.to_ascii_lowercase().contains("opena2dp");
+        let provider = if !provider_raw.is_empty() {
+            provider_raw
+        } else if is_opena2dp {
+            "OpenA2DP Project".to_string()
+        } else {
+            "Microsoft".to_string()
+        };
+
+        out.push(PnpA2dpDevice {
+            name: bt_name,
+            instance_id,
+            bt_mac,
+            provider,
+            version,
+            is_opena2dp,
+            avrcp_state,
+        });
+    }
+
+    Ok(out)
 }
 
 #[cfg(not(windows))]

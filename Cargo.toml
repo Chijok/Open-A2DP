@@ -6,10 +6,11 @@ members = [
     "crates/a2dp-codecs",
     "crates/a2dp-service",
     "crates/a2dp-ui",
+    "crates/a2dp-installer",
 ]
 
 [workspace.package]
-version = "0.28.1-beta.1"
+version = "0.31.3"
 edition = "2021"
 license = "Apache-2.0"
 

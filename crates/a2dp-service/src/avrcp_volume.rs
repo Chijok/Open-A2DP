@@ -1,9 +1,12 @@
 //! Bidirectional AVRCP 1.4+ Absolute Volume & Media Key (PASS THROUGH) handler over L2CAP PSM 0x0017.
 //! Runs fully concurrently with audio streaming thanks to FILE_FLAG_OVERLAPPED in ioctl.rs.
+//! Automatically disables Windows's conflicting stock AVRCP Transport Driver (BTHENUM\{0000110C/110E/110F})
+//! for the specific OpenA2DP-bound Bluetooth MAC after device re-pairing so PSM 0x0017 attaches without manual PowerShell steps.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use tracing::{info, warn};
 
@@ -16,6 +19,125 @@ pub struct AvrcpVolumeSync {
     stop_flag: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// Automatically disable Windows's stock Microsoft Bluetooth AVRCP Transport Driver devnodes
+/// (`{0000110C}`, `{0000110E}`, `{0000110F}`) ONLY for the specific Bluetooth MAC bound to OpenA2DP.
+/// Returns the number of newly disabled devnodes (0 if already disabled or not present).
+#[cfg(windows)]
+fn disable_windows_avrcp_for_device(bt_address: u64) -> usize {
+    static WARNED_NO_ADMIN: AtomicBool = AtomicBool::new(false);
+
+    const CR_SUCCESS: u32 = 0x0000_0000;
+    const CR_ACCESS_DENIED: u32 = 0x0000_0033;
+    const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x0000_0001;
+    const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
+    const CM_LOCATE_DEVNODE_NORMAL: u32 = 0x0000_0000;
+    const CM_DISABLE_UI_NOT_OK: u32 = 0x0000_0004;
+    const DN_HAS_PROBLEM: u32 = 0x0000_0400;
+    const CM_PROB_DISABLED: u32 = 0x0000_0016;
+
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Get_Device_ID_List_SizeW(
+            pulLen: *mut u32,
+            pszFilter: *const u16,
+            ulFlags: u32,
+        ) -> u32;
+        fn CM_Get_Device_ID_ListW(
+            pszFilter: *const u16,
+            Buffer: *mut u16,
+            BufferLen: u32,
+            ulFlags: u32,
+        ) -> u32;
+        fn CM_Locate_DevNodeW(pdnDevInst: *mut u32, pDeviceID: *const u16, ulFlags: u32) -> u32;
+        fn CM_Get_DevNode_Status(
+            pulStatus: *mut u32,
+            pulProblemNumber: *mut u32,
+            dnDevInst: u32,
+            ulFlags: u32,
+        ) -> u32;
+        fn CM_Disable_DevNode(dnDevInst: u32, ulFlags: u32) -> u32;
+    }
+
+    let mac_upper = format!("{:012X}", bt_address & 0xFFFF_FFFF_FFFF);
+    let filter: Vec<u16> = "BTHENUM\0".encode_utf16().collect();
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+
+    let mut list_len: u32 = 0;
+    let cr = unsafe { CM_Get_Device_ID_List_SizeW(&mut list_len, filter.as_ptr(), flags) };
+    if cr != CR_SUCCESS || list_len == 0 {
+        return 0;
+    }
+
+    let mut buf = vec![0u16; list_len as usize];
+    let cr = unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), list_len, flags) };
+    if cr != CR_SUCCESS {
+        return 0;
+    }
+
+    let mut disabled_count = 0usize;
+    for slice in buf.split(|&c| c == 0) {
+        if slice.is_empty() {
+            break;
+        }
+        let id = String::from_utf16_lossy(slice);
+        let id_upper = id.to_ascii_uppercase();
+        let is_avrcp = id_upper.contains("{0000110C-")
+            || id_upper.contains("{0000110E-")
+            || id_upper.contains("{0000110F-");
+        if !is_avrcp || !id_upper.contains(&mac_upper) {
+            continue;
+        }
+
+        let mut wide_id = Vec::with_capacity(slice.len() + 1);
+        wide_id.extend_from_slice(slice);
+        wide_id.push(0);
+
+        let mut devinst: u32 = 0;
+        if unsafe { CM_Locate_DevNodeW(&mut devinst, wide_id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
+            != CR_SUCCESS
+        {
+            continue;
+        }
+
+        let mut status: u32 = 0;
+        let mut problem: u32 = 0;
+        if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) } == CR_SUCCESS
+            && (status & DN_HAS_PROBLEM) != 0
+            && problem == CM_PROB_DISABLED
+        {
+            continue;
+        }
+
+        let cr_dis = unsafe { CM_Disable_DevNode(devinst, CM_DISABLE_UI_NOT_OK) };
+        if cr_dis == CR_SUCCESS {
+            disabled_count += 1;
+            info!(
+                "Auto-disabled Windows AVRCP Transport Driver ({}) so OpenA2DP can claim PSM 0x0017",
+                id
+            );
+        } else if cr_dis == CR_ACCESS_DENIED {
+            if !WARNED_NO_ADMIN.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "Cannot auto-disable Windows AVRCP Transport Driver ({}): CR_ACCESS_DENIED (run a2dp-service as Administrator)",
+                    id
+                );
+            }
+        } else {
+            warn!(
+                "CM_Disable_DevNode failed for Windows AVRCP Transport Driver ({}): CR=0x{:08X}",
+                id, cr_dis
+            );
+        }
+    }
+
+    disabled_count
+}
+
+#[cfg(not(windows))]
+fn disable_windows_avrcp_for_device(_bt_address: u64) -> usize {
+    0
 }
 
 fn build_set_absolute_volume(tx_label: u8, vol_7bit: u8) -> [u8; 14] {
@@ -179,11 +301,31 @@ fn handle_incoming_avrcp_command(driver: &KernelDriverHandle, handle: u64, buf: 
 
 impl AvrcpVolumeSync {
     pub fn start(driver: Arc<KernelDriverHandle>, bt_address: u64) -> Option<Self> {
+        // Proactively release Windows's stock AVRCP Transport Driver if it was re-enabled
+        // (e.g., after re-pairing headphones in Windows Bluetooth Settings).
+        let disabled = disable_windows_avrcp_for_device(bt_address);
+        if disabled > 0 {
+            thread::sleep(Duration::from_millis(450));
+        }
+
         let open_resp = match driver.open_l2cap(bt_address, PSM_AVCTP, 512) {
             Ok(r) => r,
-            Err(e) => {
-                warn!("AVRCP Absolute Volume (PSM 0x0017) unavailable: {e}");
-                return None;
+            Err(first_err) => {
+                // If channel was still tearing down after auto-disable, give it one brief retry
+                if disabled > 0 && (first_err.contains("0x0004") || first_err.contains("0xC00000D0"))
+                {
+                    thread::sleep(Duration::from_millis(550));
+                    match driver.open_l2cap(bt_address, PSM_AVCTP, 512) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!("AVRCP Absolute Volume (PSM 0x0017) unavailable: {e}");
+                            return None;
+                        }
+                    }
+                } else {
+                    warn!("AVRCP Absolute Volume (PSM 0x0017) unavailable: {first_err}");
+                    return None;
+                }
             }
         };
         let avrcp_handle = open_resp.channel_handle;

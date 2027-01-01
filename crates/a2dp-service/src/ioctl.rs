@@ -1,5 +1,5 @@
 //! Binary-exact IOCTL + SetupDi multi-device bridge to OpenA2dp.sys (L2CAP)
-//! and \\.\OpenA2dpAudio (PortCls WaveRT PCM capture) v0.8.
+//! and \\.\OpenA2dpAudio (PortCls WaveRT PCM capture) v0.29 (native 44.1/48/88.2/96 kHz).
 
 pub const OPENA2DP_MAX_L2CAP_PAYLOAD: usize = 1024;
 pub const OPENA2DP_MAX_PCM_CHUNK: usize = 3840;
@@ -512,7 +512,9 @@ impl AudioCaptureHandle {
         Ok(Self { handle })
     }
 
-    pub fn read_pcm(&self, max_bytes: u32, timeout_ms: u32) -> Result<(Vec<u8>, bool), String> {
+    /// Reads captured PCM bytes alongside `(running, capture_sample_rate_hz)`.
+    /// Backward compatible with older 48 kHz-only OpenA2dpAudio.sys (defaults `0 => 48000`).
+    pub fn read_pcm(&self, max_bytes: u32, timeout_ms: u32) -> Result<(Vec<u8>, bool, u32), String> {
         let req = PcmReadReq {
             max_bytes: max_bytes.min(OPENA2DP_MAX_PCM_CHUNK as u32),
             timeout_ms,
@@ -524,8 +526,11 @@ impl AudioCaptureHandle {
         };
         raw_ioctl_sync(self.handle, IOCTL_OPENA2DP_READ_PCM, Some(&req), Some(&mut resp))?;
         let len = (resp.bytes_read as usize).min(OPENA2DP_MAX_PCM_CHUNK);
-        let running = resp.stream_running != 0;
-        Ok((resp.data[..len].to_vec(), running))
+        let flags = resp.stream_running;
+        let running = (flags & 1) != 0;
+        let raw_hz = flags >> 8;
+        let capture_hz = if raw_hz >= 8_000 { raw_hz } else { 48_000 };
+        Ok((resp.data[..len].to_vec(), running, capture_hz))
     }
 }
 
@@ -547,5 +552,5 @@ impl KernelDriverHandle {
 #[cfg(not(windows))]
 impl AudioCaptureHandle {
     pub fn open() -> Result<Self, String> { Err("Unsupported OS".into()) }
-    pub fn read_pcm(&self, _max_bytes: u32, _timeout_ms: u32) -> Result<(Vec<u8>, bool), String> { Err("Unsupported OS".into()) }
+    pub fn read_pcm(&self, _max_bytes: u32, _timeout_ms: u32) -> Result<(Vec<u8>, bool, u32), String> { Err("Unsupported OS".into()) }
 }

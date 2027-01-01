@@ -41,3 +41,6 @@ Desktop.ini
 .DS_Store
 
 third_party/aosp_aptx/
+
+third_party/lhdcv5/
+dist/

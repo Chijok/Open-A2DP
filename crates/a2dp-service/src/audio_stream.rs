@@ -1,7 +1,9 @@
-//! Native PortCls WaveRT (\\.\OpenA2dpAudio) -> Dedicated Capture Thread -> Drop-Oldest Ring Queue
+//! Native PortCls WaveRT (\\.\OpenA2dpAudio, native 44.1/48/88.2/96 kHz stereo)
+//! -> Dedicated Capture Thread -> Drop-Oldest Ring Queue
+//! -> Zero-Copy Pass-Through (when capture_hz == target_hz) or Exact-Ratio Cubic Hermite Resampler
 //! -> Codec Encoder -> RTP -> OpenA2dp.sys L2CAP streamer.
 //! Decoupling WaveRT capture from synchronous L2CAP TX prevents kernel ring-buffer overruns
-//! (permanent 2-packet / ~18 ms drops) whenever Bluetooth HCI or AVDTP signaling briefly stalls.
+//! whenever Bluetooth HCI or AVDTP signaling briefly stalls.
 //! Drop-oldest queue semantics + post-AVDTP_START queue trim keep audio locked to real time
 //! after any RF/controller hiccup without replaying stale queued audio.
 //! Includes on-demand AVDTP START (0x07) / SUSPEND (0x09) + incoming AVDTP command ACK
@@ -18,28 +20,141 @@ use a2dp_core::rtp::RtpPacketizer;
 use a2dp_ipc::{ChannelMode, Codec, SamplingFrequency};
 use tracing::{info, warn};
 
-use crate::endpoint_name::get_endpoint_volume;
+use crate::endpoint_name::{get_endpoint_volume, set_endpoint_sample_rate};
 use crate::ioctl::{AudioCaptureHandle, KernelDriverHandle};
 
 const CHUNK_STEREO_FRAMES: usize = 480;
-/// 108 aptX HD blocks * 4 stereo frames = 432 frames (9.0 ms @ 48 kHz) -> 648 B + 12 B RTP = 660 B/pkt.
+/// 108 aptX HD blocks * 4 stereo frames = 432 frames (9.0 ms @ 48 kHz / 9.8 ms @ 44.1 kHz) -> 648 B + 12 B RTP = 660 B/pkt.
 /// Fits inside a single Bluetooth 2-DH5 (679 B) baseband packet, preventing 2-packet fragmentation
 /// and micro-crackles when 2.4 GHz Wi-Fi or Multipoint drops the link from 3-EDR to 2-EDR.
 const APTX_HD_CHUNK_STEREO_FRAMES: usize = 432;
+/// 2 * 128 LDAC LSU frames = 256 stereo frames (5.33 ms @ 48 kHz) -> exact 1 HQ packet (673 B <= 2-DH5 679 B),
+/// eliminating uneven 1/2-packet burst pacing caused by non-LSU-aligned 480-frame reads.
+const LDAC_CHUNK_STEREO_FRAMES: usize = 256;
 /// ~108 ms (aptX HD @ 9 ms) / ~120 ms (480-frame codecs @ 10 ms) drop-oldest shock absorber.
-/// Absorbs transient 50-100 ms RF jitter without drops, while capping max latency buildup during
-/// longer Bluetooth controller/RF stalls by discarding the oldest stale chunks first.
 const CAPTURE_QUEUE_CHUNKS: usize = 12;
-/// Max chunks retained immediately after AVDTP_START handshake completes (~18 ms),
-/// preventing back-to-back burst transmission of audio buffered while waiting for AVDTP_START ACK.
+/// Max chunks retained immediately after AVDTP_START handshake completes (~18 ms).
 const POST_START_MAX_QUEUED_CHUNKS: usize = 2;
 /// Log a warning whenever a single synchronous L2CAP media send blocks at or above this threshold.
 const SLOW_L2CAP_SEND_WARN_MS: u128 = 40;
 const IDLE_SUSPEND_SECS: u64 = 2;
 const MAX_START_REJECTS_BEFORE_RECONF: u32 = 4;
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Zero-drift exact-rational 4-point Catmull-Rom cubic Hermite stereo resampler.
+/// Runs as a zero-overhead 1:1 passthrough whenever `in_hz == out_hz` (native 44.1 / 48 / 88.2 / 96 kHz),
+/// and engages automatically with exact integer rational stepping if Windows capture rate differs.
+struct StereoResampler {
+    passthrough: bool,
+    step_num: u64,
+    step_den: u64,
+    phase_num: u64,
+    skip_frames: u64,
+    hist: [[f32; 2]; 4],
+}
+
+impl StereoResampler {
+    fn new(in_hz: u64, out_hz: u64) -> Self {
+        let in_hz = in_hz.max(8_000);
+        let out_hz = out_hz.max(8_000);
+        if in_hz == out_hz {
+            return Self {
+                passthrough: true,
+                step_num: 1,
+                step_den: 1,
+                phase_num: 0,
+                skip_frames: 0,
+                hist: [[0.0; 2]; 4],
+            };
+        }
+        let g = gcd_u64(in_hz, out_hz);
+        Self {
+            passthrough: false,
+            step_num: in_hz / g,
+            step_den: out_hz / g,
+            phase_num: 0,
+            skip_frames: 0,
+            hist: [[0.0; 2]; 4],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.phase_num = 0;
+        self.skip_frames = 0;
+        self.hist = [[0.0; 2]; 4];
+    }
+
+    #[inline]
+    fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> i16 {
+        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let a2 = -0.5 * y0 + 0.5 * y2;
+        let a3 = y1;
+        (((a0 * t + a1) * t + a2) * t + a3)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16
+    }
+
+    fn push_pcm_le_bytes(&mut self, pcm_bytes: &[u8], out: &mut Vec<i16>) {
+        if self.passthrough {
+            for pair in pcm_bytes.chunks_exact(2) {
+                out.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            return;
+        }
+
+        let inv_den = 1.0_f32 / self.step_den as f32;
+        for frame in pcm_bytes.chunks_exact(4) {
+            let l = i16::from_le_bytes([frame[0], frame[1]]) as f32;
+            let r = i16::from_le_bytes([frame[2], frame[3]]) as f32;
+            self.hist[0] = self.hist[1];
+            self.hist[1] = self.hist[2];
+            self.hist[2] = self.hist[3];
+            self.hist[3] = [l, r];
+
+            if self.skip_frames > 0 {
+                self.skip_frames -= 1;
+                continue;
+            }
+
+            while self.phase_num < self.step_den {
+                let t = self.phase_num as f32 * inv_den;
+                let out_l = Self::catmull_rom(
+                    self.hist[0][0],
+                    self.hist[1][0],
+                    self.hist[2][0],
+                    self.hist[3][0],
+                    t,
+                );
+                let out_r = Self::catmull_rom(
+                    self.hist[0][1],
+                    self.hist[1][1],
+                    self.hist[2][1],
+                    self.hist[3][1],
+                    t,
+                );
+                out.push(out_l);
+                out.push(out_r);
+                self.phase_num += self.step_num;
+            }
+
+            let advance = self.phase_num / self.step_den;
+            self.phase_num %= self.step_den;
+            self.skip_frames = advance.saturating_sub(1);
+        }
+    }
+}
+
 struct PcmQueueState {
-    buf: VecDeque<(Vec<u8>, bool)>,
+    buf: VecDeque<(Vec<u8>, bool, u32)>,
     closed: bool,
     dropped_oldest: u64,
 }
@@ -48,6 +163,7 @@ enum QueuePop {
     Item {
         pcm_bytes: Vec<u8>,
         running: bool,
+        capture_hz: u32,
         dropped_oldest: u64,
     },
     Timeout,
@@ -74,9 +190,7 @@ impl PcmRingQueue {
         }
     }
 
-    /// Push a fresh PCM chunk. If the queue is full, discards the oldest stale chunk(s)
-    /// so the TX thread always recovers straight to live audio without blocking WaveRT capture.
-    fn push(&self, pcm_bytes: Vec<u8>, running: bool) -> bool {
+    fn push(&self, pcm_bytes: Vec<u8>, running: bool, capture_hz: u32) -> bool {
         let mut st = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -88,7 +202,7 @@ impl PcmRingQueue {
             st.buf.pop_front();
             st.dropped_oldest = st.dropped_oldest.saturating_add(1);
         }
-        st.buf.push_back((pcm_bytes, running));
+        st.buf.push_back((pcm_bytes, running, capture_hz));
         self.not_empty.notify_one();
         true
     }
@@ -105,12 +219,13 @@ impl PcmRingQueue {
             };
             st = guard;
         }
-        if let Some((pcm_bytes, running)) = st.buf.pop_front() {
+        if let Some((pcm_bytes, running, capture_hz)) = st.buf.pop_front() {
             let dropped_oldest = st.dropped_oldest;
             st.dropped_oldest = 0;
             QueuePop::Item {
                 pcm_bytes,
                 running,
+                capture_hz,
                 dropped_oldest,
             }
         } else if st.closed {
@@ -120,7 +235,6 @@ impl PcmRingQueue {
         }
     }
 
-    /// Discard stale chunks from the front of the queue, keeping at most `keep` most recent chunks.
     fn trim_to_latest(&self, keep: usize) -> usize {
         let mut st = match self.state.lock() {
             Ok(g) => g,
@@ -295,7 +409,6 @@ fn send_avdtp_signal(
             continue;
         }
         if msg_type == 0x03 {
-            // For START (0x07) and SUSPEND (0x09), AVDTP 1.3 Reject is 4 bytes: [hdr, sig, acp_seid, error_code]
             let code = if (signal_id == 0x07 || signal_id == 0x09) && resp.len() >= 4 {
                 resp[3]
             } else {
@@ -335,9 +448,18 @@ impl AudioStreamer {
             bitrate_kbps,
         })?;
 
+        let target_hz = if codec == Codec::Opus {
+            48_000
+        } else {
+            sample_rate.hz()
+        };
+        // Automatically align Windows endpoint sample rate (44.1/48/88.2/96 kHz) for native 1:1 passthrough
+        let _ = set_endpoint_sample_rate(target_hz);
+
         info!(
-            "AudioStreamer ready on \\\\.\\OpenA2dpAudio (48 kHz stereo) -> {} [{}] (media=0x{:X}, sig=0x{:X}, SEID={}, Multipoint on-demand)",
+            "AudioStreamer ready on \\\\.\\OpenA2dpAudio -> {} @ {} [{}] (media=0x{:X}, sig=0x{:X}, SEID={}, Multipoint on-demand)",
             codec.display_name(),
+            sample_rate.label(),
             encoder.backend_name(),
             media_handle,
             signaling_handle,
@@ -346,6 +468,7 @@ impl AudioStreamer {
 
         let chunk_stereo_frames: usize = match codec {
             Codec::AptXhd => APTX_HD_CHUNK_STEREO_FRAMES,
+            Codec::LDAC | Codec::AptXll => LDAC_CHUNK_STEREO_FRAMES,
             _ => CHUNK_STEREO_FRAMES,
         };
         let chunk_samples = chunk_stereo_frames * 2;
@@ -365,13 +488,13 @@ impl AudioStreamer {
         let queue_cap = Arc::clone(&queue);
         let queue_tx = Arc::clone(&queue);
 
-        // Dedicated real-time WaveRT capture thread: never blocked by Bluetooth L2CAP TX or AVDTP signaling.
+        // Dedicated real-time WaveRT capture thread
         let capture_worker = thread::spawn(move || {
             boost_audio_thread_priority();
             while !stop_cap.load(Ordering::Relaxed) {
                 match audio_capture.read_pcm(chunk_bytes as u32, 25) {
-                    Ok((pcm_bytes, running)) => {
-                        if !queue_cap.push(pcm_bytes, running) {
+                    Ok((pcm_bytes, running, capture_hz)) => {
+                        if !queue_cap.push(pcm_bytes, running, capture_hz) {
                             break;
                         }
                     }
@@ -384,13 +507,16 @@ impl AudioStreamer {
             queue_cap.close();
         });
 
-        // Dedicated Bluetooth encode + L2CAP TX thread
+        // Dedicated Bluetooth passthrough/resample + encode + L2CAP TX thread
         let tx_worker = thread::spawn(move || {
             boost_audio_thread_priority();
             #[cfg(windows)]
             let _timer_guard = HighResTimerGuard::acquire();
 
-            let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
+            let target_hz_u64 = target_hz as u64;
+            let mut current_in_hz: u64 = 0; // 0 forces initial mode log on first captured chunk
+            let mut resampler = StereoResampler::new(target_hz_u64, target_hz_u64);
+            let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 4);
             let mut encoded_packets: Vec<Vec<u8>> = Vec::with_capacity(4);
             let mut rtp = RtpPacketizer::new(0x0000_0001, 96);
             let mut packets_sent: u64 = 0;
@@ -402,8 +528,6 @@ impl AudioStreamer {
             let mut consecutive_start_rejects: u32 = 0;
 
             while !stop_tx.load(Ordering::Relaxed) {
-                // Poll incoming AVDTP commands (DELAYREPORT / SUSPEND / CLOSE).
-                // While actively streaming, poll infrequently so signaling IOCTLs don't disturb L2CAP pacing.
                 let sig_poll_interval = if avdtp_started {
                     Duration::from_millis(3000)
                 } else {
@@ -416,6 +540,7 @@ impl AudioStreamer {
                     if st.remote_suspended {
                         avdtp_started = false;
                         accum.clear();
+                        resampler.reset();
                         queue_tx.trim_to_latest(0);
                     }
                     if st.remote_closed {
@@ -429,10 +554,34 @@ impl AudioStreamer {
                     QueuePop::Item {
                         pcm_bytes,
                         running,
+                        capture_hz,
                         dropped_oldest,
                     } => {
+                        let in_hz = (capture_hz as u64).max(8_000);
+                        if in_hz != current_in_hz {
+                            current_in_hz = in_hz;
+                            resampler = StereoResampler::new(current_in_hz, target_hz_u64);
+                            accum.clear();
+                            if current_in_hz == target_hz_u64 {
+                                info!(
+                                    "Native 1:1 passthrough active: {} Hz -> {} @ {} (zero resampling)",
+                                    current_in_hz,
+                                    codec.display_name(),
+                                    sample_rate.label()
+                                );
+                            } else {
+                                info!(
+                                    "Dynamic resampler active: {} Hz -> {} ({})",
+                                    current_in_hz,
+                                    sample_rate.label(),
+                                    codec.display_name()
+                                );
+                            }
+                        }
+
                         if dropped_oldest > 0 && avdtp_started {
-                            let approx_ms = (dropped_oldest as usize * chunk_stereo_frames) / 48;
+                            let approx_ms = ((dropped_oldest * chunk_stereo_frames as u64) * 1000)
+                                / current_in_hz.max(1);
                             warn!(
                                 "Audio capture queue overflow: dropped {} oldest chunk(s) (~{} ms) to stay live",
                                 dropped_oldest, approx_ms
@@ -450,7 +599,6 @@ impl AudioStreamer {
                             playing_tx.store(true, Ordering::Relaxed);
                         }
 
-                        // Suspend AVDTP after 2s of silence / stopped stream so Multipoint & Smart Control are free
                         if avdtp_started {
                             let idle_expired = !running
                                 || last_audio_at
@@ -475,6 +623,7 @@ impl AudioStreamer {
                                 avdtp_started = false;
                                 playing_tx.store(false, Ordering::Relaxed);
                                 accum.clear();
+                                resampler.reset();
                                 queue_tx.trim_to_latest(0);
                                 if st.remote_closed {
                                     reconf_tx.store(true, Ordering::Relaxed);
@@ -488,6 +637,7 @@ impl AudioStreamer {
                                 consecutive_start_rejects = 0;
                                 playing_tx.store(false, Ordering::Relaxed);
                                 accum.clear();
+                                resampler.reset();
                                 continue;
                             }
                             let mut st = IncomingSignalState::default();
@@ -505,12 +655,17 @@ impl AudioStreamer {
                                     let trimmed = queue_tx.trim_to_latest(POST_START_MAX_QUEUED_CHUNKS);
                                     if trimmed > 0 {
                                         info!(
-                                            "AVDTP_START sent — streaming {} live (trimmed {} stale queued chunk(s))",
+                                            "AVDTP_START sent — streaming {} @ {} live (trimmed {} stale queued chunk(s))",
                                             codec.display_name(),
+                                            sample_rate.label(),
                                             trimmed
                                         );
                                     } else {
-                                        info!("AVDTP_START sent — streaming {} live", codec.display_name());
+                                        info!(
+                                            "AVDTP_START sent — streaming {} @ {} live",
+                                            codec.display_name(),
+                                            sample_rate.label()
+                                        );
                                     }
                                 }
                                 Err(e) => {
@@ -540,9 +695,8 @@ impl AudioStreamer {
                         if pcm_bytes.is_empty() {
                             continue;
                         }
-                        for pair in pcm_bytes.chunks_exact(2) {
-                            accum.push(i16::from_le_bytes([pair[0], pair[1]]));
-                        }
+                        resampler.push_pcm_le_bytes(&pcm_bytes, &mut accum);
+
                         while accum.len() >= chunk_samples {
                             let mut pcm_block: Vec<i16> = accum.drain(..chunk_samples).collect();
 
@@ -570,14 +724,19 @@ impl AudioStreamer {
                                         continue;
                                     }
                                     let packet = match codec {
-                                        Codec::AptX => payload.clone(),
+                                        Codec::AptX | Codec::AptXll => payload.clone(),
                                         Codec::LDAC => {
                                             let frames = ((payload[0] & 0x0F) as u32).max(1);
                                             rtp.build_packet(frames * ldac_frame_samples, payload)
                                         }
-                                        Codec::SBC => {
+                                        Codec::SBC | Codec::SbcXq => {
                                             let frames = ((payload[0] & 0x0F) as u32).max(1);
                                             rtp.build_packet(frames * 128, payload)
+                                        }
+                                        Codec::Opus => rtp.build_packet(960, payload),
+                                        Codec::LHDC => {
+                                            let step = (target_hz / 50).max(240);
+                                            rtp.build_packet(step, payload)
                                         }
                                         _ => rtp.build_packet(chunk_stereo_frames as u32, payload),
                                     };
@@ -599,8 +758,9 @@ impl AudioStreamer {
                                     }
                                     if packets_sent == 1 || packets_sent % 500 == 0 {
                                         info!(
-                                            "Streaming {} native PortCls live: {} packets sent ({} B/pkt)",
+                                            "Streaming {} @ {} native PortCls live: {} packets sent ({} B/pkt)",
                                             codec.display_name(),
+                                            sample_rate.label(),
                                             packets_sent,
                                             packet.len()
                                         );

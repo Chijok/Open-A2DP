@@ -1,10 +1,10 @@
-; OpenA2DP Audio v0.8 — Pure WDM PortCls WaveRT Virtual Audio Driver
+; OpenA2DP Audio v0.29.3 — Pure WDM PortCls WaveRT Virtual Audio Driver
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
-DriverVer   = 12/18/2026,0.23.0.0
+DriverVer   = 12/31/2026,0.29.3.0
 CatalogFile = OpenA2dpAudio.cat
 PnpLockdown = 1
 

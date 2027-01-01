@@ -6,51 +6,78 @@ pub const DEFAULT_TCP_FALLBACK: &str = "127.0.0.1:47221";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Codec {
     SBC,
+    #[serde(rename = "SBC XQ")]
+    SbcXq,
     AAC,
     #[serde(rename = "aptX")]
     AptX,
+    #[serde(rename = "aptX LL")]
+    AptXll,
     #[serde(rename = "aptX HD")]
     AptXhd,
     LDAC,
+    #[serde(rename = "LHDC v5")]
+    LHDC,
+    Opus,
 }
 
 impl Codec {
     pub fn display_name(&self) -> &'static str {
         match self {
             Codec::SBC => "SBC",
+            Codec::SbcXq => "SBC XQ",
             Codec::AAC => "AAC",
             Codec::AptX => "aptX",
+            Codec::AptXll => "aptX LL",
             Codec::AptXhd => "aptX HD",
             Codec::LDAC => "LDAC",
+            Codec::LHDC => "LHDC v5",
+            Codec::Opus => "Opus",
         }
     }
 
     pub fn badge(&self) -> &'static str {
         match self {
             Codec::SBC => "SB",
+            Codec::SbcXq => "XQ",
             Codec::AAC => "AA",
             Codec::AptX | Codec::AptXhd => "AP",
+            Codec::AptXll => "LL",
             Codec::LDAC => "LD",
+            Codec::LHDC => "LH",
+            Codec::Opus => "OP",
         }
     }
 
     pub fn description(&self) -> &'static str {
         match self {
             Codec::SBC => "Universal Bluetooth audio",
+            Codec::SbcXq => "Dual-Channel 551 kbps SBC (Experimental)",
             Codec::AAC => "Balanced quality and compatibility",
             Codec::AptX => "Reliable low-latency audio",
+            Codec::AptXll => "Ultra-low latency aptX (Experimental)",
             Codec::AptXhd => "Rich, detailed Bluetooth audio",
             Codec::LDAC => "High-resolution wireless audio",
+            Codec::LHDC => "Savitech Hi-Res up to 192 kHz (Experimental)",
+            Codec::Opus => "Open-source A2DP Opus (Experimental)",
         }
+    }
+
+    pub fn is_experimental(&self) -> bool {
+        matches!(self, Codec::SbcXq | Codec::AptXll | Codec::LHDC | Codec::Opus)
     }
 
     pub fn max_bitrate_kbps(&self) -> u32 {
         match self {
             Codec::SBC => 328,
+            Codec::SbcXq => 551,
             Codec::AAC => 320,
             Codec::AptX => 352,
+            Codec::AptXll => 352,
             Codec::AptXhd => 576,
             Codec::LDAC => 990,
+            Codec::LHDC => 1000,
+            Codec::Opus => 512,
         }
     }
 
@@ -62,15 +89,16 @@ impl Codec {
                 SamplingFrequency::Khz44_1,
                 SamplingFrequency::Khz48,
             ],
-            Codec::AAC | Codec::AptX | Codec::AptXhd => {
+            Codec::SbcXq | Codec::AAC | Codec::AptX | Codec::AptXll | Codec::AptXhd => {
                 &[SamplingFrequency::Khz44_1, SamplingFrequency::Khz48]
             }
-            Codec::LDAC => &[
+            Codec::LDAC | Codec::LHDC => &[
                 SamplingFrequency::Khz44_1,
                 SamplingFrequency::Khz48,
                 SamplingFrequency::Khz88_2,
                 SamplingFrequency::Khz96,
             ],
+            Codec::Opus => &[SamplingFrequency::Khz48],
         }
     }
 
@@ -82,7 +110,10 @@ impl Codec {
                 ChannelMode::DualChannel,
                 ChannelMode::Mono,
             ],
-            Codec::AAC | Codec::AptX | Codec::AptXhd => &[ChannelMode::Stereo, ChannelMode::Mono],
+            Codec::SbcXq => &[ChannelMode::DualChannel],
+            Codec::AAC | Codec::AptX | Codec::AptXll | Codec::AptXhd | Codec::LHDC | Codec::Opus => {
+                &[ChannelMode::Stereo, ChannelMode::Mono]
+            }
             Codec::LDAC => &[
                 ChannelMode::Stereo,
                 ChannelMode::DualChannel,

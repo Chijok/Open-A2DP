@@ -211,6 +211,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(have_aosp_aptxhd)");
     println!("cargo::rustc-check-cfg=cfg(have_ldac)");
     println!("cargo::rustc-check-cfg=cfg(have_aosp_sbc)");
+    println!("cargo::rustc-check-cfg=cfg(have_lhdcv5)");
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -380,5 +381,34 @@ typedef ptrdiff_t ssize_t;
         force_include_flag(&mut build, &msvc_compat);
         build.compile("aosp_sbc_static");
         println!("cargo:rustc-cfg=have_aosp_sbc");
+    }
+
+    // 5. Portable C99 LHDC v5 encoder (Apache-2.0, via third_party/lhdcv5)
+    let lhdc_root = third_party.join("lhdcv5");
+    let lhdc_src = lhdc_root.join("src");
+    let lhdc_hdr = lhdc_root.join("include/lhdcv5_enc.h");
+    let lhdc_wrapper = manifest_dir.join("csrc/lhdcv5_wrapper.c");
+    println!("cargo:rerun-if-changed={}", lhdc_src.display());
+    println!("cargo:rerun-if-changed={}", lhdc_wrapper.display());
+    let lhdc_files = collect_c_files(&lhdc_src);
+    if !lhdc_files.is_empty() && lhdc_hdr.exists() && lhdc_wrapper.exists() {
+        let mut build = cc::Build::new();
+        for f in &lhdc_files {
+            println!("cargo:rerun-if-changed={}", f.display());
+            build.file(f);
+        }
+        build
+            .file(&lhdc_wrapper)
+            .define("LHDCV5_MAX_SAMPLE_RATE", "96000")
+            .include(lhdc_root.join("include"))
+            .include(&lhdc_src)
+            .opt_level(3)
+            .warnings(false);
+        if build.get_compiler().is_like_msvc() {
+            build.include(&msvc_shims);
+        }
+        force_include_flag(&mut build, &msvc_compat);
+        build.compile("lhdcv5_static");
+        println!("cargo:rustc-cfg=have_lhdcv5");
     }
 }

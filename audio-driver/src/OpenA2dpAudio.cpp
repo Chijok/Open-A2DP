@@ -1,6 +1,6 @@
-// OpenA2DP Audio v0.8 — Pure WDM PortCls WaveRT + Topology Virtual Audio Driver
-// Exposes "OpenA2DP Audio" (48 kHz, 16-bit Stereo Headphones) in Windows Sound Settings
-// and streams captured PCM frames to user-mode via \\.\OpenA2dpAudio (IOCTL_OPENA2DP_READ_PCM).
+// OpenA2DP Audio v0.29 — Pure WDM PortCls WaveRT + Topology Virtual Audio Driver
+// Exposes "OpenA2DP Audio" (44.1 / 48 / 88.2 / 96 kHz, 16-bit Stereo Headphones) in Windows Sound Settings
+// and streams native captured PCM frames + active sample rate to user-mode via \\.\OpenA2dpAudio.
 //
 // License: Apache-2.0 (Clean-room original implementation)
 
@@ -15,16 +15,27 @@
 #include "open_a2dp_audio_ioctl.h"
 
 #define OPENA2DP_AUDIO_TAG        'AD2O'
-#define OPENA2DP_SAMPLE_RATE      48000
+#define OPENA2DP_DEFAULT_RATE     48000
+#define OPENA2DP_MIN_SAMPLE_RATE  44100
+#define OPENA2DP_MAX_SAMPLE_RATE  96000
 #define OPENA2DP_CHANNELS         2
 #define OPENA2DP_BITS_PER_SAMPLE  16
 #define OPENA2DP_BLOCK_ALIGN      4
-#define OPENA2DP_BYTES_PER_SEC    (OPENA2DP_SAMPLE_RATE * OPENA2DP_BLOCK_ALIGN)
-#define OPENA2DP_10MS_BYTES       (OPENA2DP_BYTES_PER_SEC / 100)  // 1920 bytes
-#define OPENA2DP_PCM_RING_BYTES   (OPENA2DP_10MS_BYTES * 16)      // 160 ms ring buffer
+#define OPENA2DP_MAX_10MS_BYTES   ((OPENA2DP_MAX_SAMPLE_RATE * OPENA2DP_BLOCK_ALIGN) / 100) // 3840 bytes @ 96 kHz
+#define OPENA2DP_PCM_RING_BYTES   (OPENA2DP_MAX_10MS_BYTES * 16)                             // 61440 bytes (>= 160 ms @ 96 kHz)
+#define OPENA2DP_DPC_CHUNK_BYTES  (OPENA2DP_MAX_10MS_BYTES * 4)                              // 15360 bytes (40 ms @ 96 kHz)
 
 #define CONTROL_DEVICE_NAME       L"\\Device\\OpenA2dpAudio"
 #define CONTROL_SYMLINK_NAME      L"\\DosDevices\\OpenA2dpAudio"
+
+static BOOLEAN IsSupportedSampleRate(ULONG Rate) {
+    return (Rate == 44100 || Rate == 48000 || Rate == 88200 || Rate == 96000);
+}
+
+static ULONG Calc10MsBytes(ULONG Rate) {
+    ULONG b = (Rate * OPENA2DP_BLOCK_ALIGN) / 100;
+    return b & ~static_cast<ULONG>(OPENA2DP_BLOCK_ALIGN - 1);
+}
 
 // ============================================================================
 // Kernel C++ placement / operator new & delete (no CRT required)
@@ -66,6 +77,7 @@ typedef struct _OPENA2DP_PCM_RING {
     ULONG         WritePos;
     ULONG         Available;
     volatile LONG StreamRunning;
+    volatile LONG SampleRateHz;
 } OPENA2DP_PCM_RING;
 
 static OPENA2DP_PCM_RING g_Ring;
@@ -74,6 +86,18 @@ static PDRIVER_DISPATCH  g_OrigCreate = nullptr;
 static PDRIVER_DISPATCH  g_OrigClose = nullptr;
 static PDRIVER_DISPATCH  g_OrigDeviceControl = nullptr;
 static PDRIVER_UNLOAD    g_OrigUnload = nullptr;
+
+static VOID RingResetOnRateChange(ULONG NewRateHz) {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Ring.Lock, &irql);
+    if (static_cast<ULONG>(g_Ring.SampleRateHz) != NewRateHz) {
+        g_Ring.ReadPos = 0;
+        g_Ring.WritePos = 0;
+        g_Ring.Available = 0;
+        g_Ring.SampleRateHz = static_cast<LONG>(NewRateHz);
+    }
+    KeReleaseSpinLock(&g_Ring.Lock, irql);
+}
 
 static VOID RingPushPcm(_In_reads_bytes_(Length) const UCHAR* Data, _In_ ULONG Length) {
     if (!Data || Length == 0) {
@@ -157,10 +181,15 @@ static NTSTATUS RingReadPcm(_In_ POPENA2DP_PCM_READ_REQ Req, _Out_ POPENA2DP_PCM
         g_Ring.ReadPos = (g_Ring.ReadPos + toCopy) % OPENA2DP_PCM_RING_BYTES;
         g_Ring.Available -= toCopy;
     }
+    ULONG rateHz = static_cast<ULONG>(g_Ring.SampleRateHz);
     KeReleaseSpinLock(&g_Ring.Lock, irql);
 
+    if (!IsSupportedSampleRate(rateHz)) {
+        rateHz = OPENA2DP_DEFAULT_RATE;
+    }
     Resp->BytesRead = toCopy;
-    Resp->StreamRunning = (g_Ring.StreamRunning != 0) ? 1 : 0;
+    // Bit 0: running flag; Bits 8..31: active capture sample rate in Hz
+    Resp->StreamRunning = (rateHz << 8) | ((g_Ring.StreamRunning != 0) ? 1UL : 0UL);
     return STATUS_SUCCESS;
 }
 
@@ -173,11 +202,15 @@ public:
         : m_RefCount(1),
           m_PortStream(PortStream),
           m_State(KSSTATE_STOP),
+          m_SampleRate(OPENA2DP_DEFAULT_RATE),
+          m_BytesPerSec(OPENA2DP_DEFAULT_RATE * OPENA2DP_BLOCK_ALIGN),
+          m_10MsBytes(Calc10MsBytes(OPENA2DP_DEFAULT_RATE)),
           m_BufferMdl(nullptr),
           m_BufferVa(nullptr),
           m_BufferSize(0),
           m_LastReadOffset(0),
           m_PlayPosition(0),
+          m_BasePosition(0),
           m_TimerActive(FALSE) {
         if (m_PortStream) {
             m_PortStream->AddRef();
@@ -187,6 +220,7 @@ public:
         KeInitializeDpc(&m_Dpc, TimerDpcRoutine, this);
         m_StartQpc.QuadPart = 0;
         m_QpcFreq.QuadPart = 1;
+        RtlZeroMemory(m_DpcChunk, sizeof(m_DpcChunk));
     }
 
     ~COpenA2dpWaveRTStream() {
@@ -240,11 +274,21 @@ public:
             wf->WaveFormatEx.wFormatTag != WAVE_FORMAT_EXTENSIBLE) {
             return STATUS_NOT_SUPPORTED;
         }
-        if (wf->WaveFormatEx.nSamplesPerSec != OPENA2DP_SAMPLE_RATE ||
+        if (!IsSupportedSampleRate(wf->WaveFormatEx.nSamplesPerSec) ||
             wf->WaveFormatEx.nChannels != OPENA2DP_CHANNELS ||
             wf->WaveFormatEx.wBitsPerSample != OPENA2DP_BITS_PER_SAMPLE) {
             return STATUS_NOT_SUPPORTED;
         }
+
+        ULONG rate = wf->WaveFormatEx.nSamplesPerSec;
+        KIRQL irql;
+        KeAcquireSpinLock(&m_PosLock, &irql);
+        m_SampleRate = rate;
+        m_BytesPerSec = rate * OPENA2DP_BLOCK_ALIGN;
+        m_10MsBytes = Calc10MsBytes(rate);
+        KeReleaseSpinLock(&m_PosLock, irql);
+
+        RingResetOnRateChange(rate);
         return STATUS_SUCCESS;
     }
 
@@ -257,8 +301,10 @@ public:
                 if (m_QpcFreq.QuadPart <= 0) m_QpcFreq.QuadPart = 1;
                 m_BasePosition = m_PlayPosition;
                 m_State = KSSTATE_RUN;
+                ULONG rate = m_SampleRate;
                 KeReleaseSpinLock(&m_PosLock, irql);
 
+                RingResetOnRateChange(rate);
                 InterlockedExchange(&g_Ring.StreamRunning, 1);
                 StartTimer();
             }
@@ -285,6 +331,7 @@ public:
         KeAcquireSpinLock(&m_PosLock, &irql);
         ULONGLONG pos = ComputeCurrentPlayPosLocked();
         ULONG bufSize = m_BufferSize;
+        ULONG leadBytes = m_10MsBytes;
         KeReleaseSpinLock(&m_PosLock, irql);
 
         if (bufSize == 0) {
@@ -292,7 +339,7 @@ public:
             Position->WriteOffset = 0;
         } else {
             Position->PlayOffset = pos % bufSize;
-            Position->WriteOffset = (pos + OPENA2DP_10MS_BYTES) % bufSize;
+            Position->WriteOffset = (pos + leadBytes) % bufSize;
         }
         return STATUS_SUCCESS;
     }
@@ -308,9 +355,13 @@ public:
             return STATUS_INVALID_PARAMETER;
         }
 
+        ULONG minSize = m_10MsBytes * 2;
+        if (minSize < OPENA2DP_BLOCK_ALIGN * 64) {
+            minSize = OPENA2DP_BLOCK_ALIGN * 64;
+        }
         ULONG size = RequestedSize;
-        if (size < OPENA2DP_10MS_BYTES * 2) {
-            size = OPENA2DP_10MS_BYTES * 2;
+        if (size < minSize) {
+            size = minSize;
         }
         // Align up to 4-byte frame boundary
         size = (size + (OPENA2DP_BLOCK_ALIGN - 1)) & ~(OPENA2DP_BLOCK_ALIGN - 1);
@@ -376,7 +427,7 @@ public:
 
     STDMETHODIMP_(VOID) GetHWLatency(_Out_ KSRTAUDIO_HWLATENCY* hwLatency) override {
         if (hwLatency) {
-            hwLatency->FifoSize = OPENA2DP_10MS_BYTES;
+            hwLatency->FifoSize = m_10MsBytes;
             hwLatency->ChipsetDelay = 0;
             hwLatency->CodecDelay = 0;
         }
@@ -400,7 +451,7 @@ private:
         LARGE_INTEGER now = KeQueryPerformanceCounter(nullptr);
         LONGLONG deltaTicks = now.QuadPart - m_StartQpc.QuadPart;
         if (deltaTicks < 0) deltaTicks = 0;
-        ULONGLONG deltaBytes = (static_cast<ULONGLONG>(deltaTicks) * OPENA2DP_BYTES_PER_SEC) /
+        ULONGLONG deltaBytes = (static_cast<ULONGLONG>(deltaTicks) * m_BytesPerSec) /
                                static_cast<ULONGLONG>(m_QpcFreq.QuadPart);
         deltaBytes &= ~static_cast<ULONGLONG>(OPENA2DP_BLOCK_ALIGN - 1);
         m_PlayPosition = m_BasePosition + deltaBytes;
@@ -442,7 +493,6 @@ private:
     }
 
     VOID DrainCyclicBuffer() {
-        UCHAR localChunk[OPENA2DP_10MS_BYTES * 4];
         ULONG copied = 0;
 
         KIRQL irql;
@@ -453,17 +503,18 @@ private:
             ULONG delta = (curOff >= m_LastReadOffset)
                               ? (curOff - m_LastReadOffset)
                               : (m_BufferSize - m_LastReadOffset + curOff);
-            if (delta > sizeof(localChunk)) {
+            ULONG maxChunk = sizeof(m_DpcChunk);
+            if (delta > maxChunk) {
                 // Skip ahead if DPC was delayed > 40 ms
-                m_LastReadOffset = (curOff + m_BufferSize - sizeof(localChunk)) % m_BufferSize;
-                delta = sizeof(localChunk);
+                m_LastReadOffset = (curOff + m_BufferSize - maxChunk) % m_BufferSize;
+                delta = maxChunk;
             }
             if (delta > 0) {
                 ULONG first = m_BufferSize - m_LastReadOffset;
                 if (first > delta) first = delta;
-                RtlCopyMemory(localChunk, m_BufferVa + m_LastReadOffset, first);
+                RtlCopyMemory(m_DpcChunk, m_BufferVa + m_LastReadOffset, first);
                 if (delta > first) {
-                    RtlCopyMemory(localChunk + first, m_BufferVa, delta - first);
+                    RtlCopyMemory(m_DpcChunk + first, m_BufferVa, delta - first);
                 }
                 m_LastReadOffset = curOff;
                 copied = delta;
@@ -472,7 +523,7 @@ private:
         KeReleaseSpinLock(&m_PosLock, irql);
 
         if (copied > 0) {
-            RingPushPcm(localChunk, copied);
+            RingPushPcm(m_DpcChunk, copied);
         }
     }
 
@@ -480,6 +531,9 @@ private:
     PPORTWAVERTSTREAM m_PortStream;
     KSSTATE           m_State;
     KSPIN_LOCK        m_PosLock;
+    ULONG             m_SampleRate;
+    ULONG             m_BytesPerSec;
+    ULONG             m_10MsBytes;
     PMDL              m_BufferMdl;
     PUCHAR            m_BufferVa;
     ULONG             m_BufferSize;
@@ -491,30 +545,40 @@ private:
     KTIMER            m_Timer;
     KDPC              m_Dpc;
     BOOLEAN           m_TimerActive;
+    UCHAR             m_DpcChunk[OPENA2DP_DPC_CHUNK_BYTES];
 };
 
 // ============================================================================
-// WaveRT Filter Descriptors
+// WaveRT Filter Descriptors (44.1 / 48 / 88.2 / 96 kHz, 16-bit Stereo PCM)
 // ============================================================================
-static KSDATARANGE_AUDIO g_WavePinDataRangePcm = {
-    {
-        sizeof(KSDATARANGE_AUDIO),
-        0,
-        0,
-        0,
-        STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
-        STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
-        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
-    },
-    OPENA2DP_CHANNELS,
-    OPENA2DP_BITS_PER_SAMPLE,
-    OPENA2DP_BITS_PER_SAMPLE,
-    OPENA2DP_SAMPLE_RATE,
-    OPENA2DP_SAMPLE_RATE
+#define OPENA2DP_DEFINE_PCM_RANGE(Name, RateHz) \
+static KSDATARANGE_AUDIO Name = { \
+    { \
+        sizeof(KSDATARANGE_AUDIO), \
+        0, \
+        0, \
+        0, \
+        STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO), \
+        STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM), \
+        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX) \
+    }, \
+    OPENA2DP_CHANNELS, \
+    OPENA2DP_BITS_PER_SAMPLE, \
+    OPENA2DP_BITS_PER_SAMPLE, \
+    (RateHz), \
+    (RateHz) \
 };
+
+OPENA2DP_DEFINE_PCM_RANGE(g_WavePinDataRange48k, 48000)
+OPENA2DP_DEFINE_PCM_RANGE(g_WavePinDataRange44k, 44100)
+OPENA2DP_DEFINE_PCM_RANGE(g_WavePinDataRange96k, 96000)
+OPENA2DP_DEFINE_PCM_RANGE(g_WavePinDataRange88k, 88200)
 
 static PKSDATARANGE g_WaveHostPinRanges[] = {
-    reinterpret_cast<PKSDATARANGE>(&g_WavePinDataRangePcm)
+    reinterpret_cast<PKSDATARANGE>(&g_WavePinDataRange48k),
+    reinterpret_cast<PKSDATARANGE>(&g_WavePinDataRange44k),
+    reinterpret_cast<PKSDATARANGE>(&g_WavePinDataRange96k),
+    reinterpret_cast<PKSDATARANGE>(&g_WavePinDataRange88k)
 };
 
 static KSDATARANGE g_BridgeDataRange = {
@@ -532,9 +596,9 @@ static PKSDATARANGE g_BridgePinRanges[] = {
 };
 
 static PCPIN_DESCRIPTOR g_WavePins[] = {
-    // Pin 0: Host Render Sink
+    // Pin 0: Host Render Sink (allow up to 4 instances so AudioSrv can probe/switch rates live)
     {
-        1, 1, 0,
+        4, 4, 0,
         nullptr,
         {
             0, nullptr, 0, nullptr,
@@ -640,13 +704,39 @@ public:
         _Out_writes_bytes_to_opt_(OutputBufferLength, *ResultantFormatLength) PVOID ResultantFormat,
         _Out_ PULONG ResultantFormatLength
     ) override {
-        UNREFERENCED_PARAMETER(DataRange);
-        UNREFERENCED_PARAMETER(MatchingDataRange);
-        if (PinId != 0 || !ResultantFormatLength) {
+        if (PinId != 0 || !ResultantFormatLength || !DataRange || !MatchingDataRange) {
             return STATUS_NOT_IMPLEMENTED;
         }
+        if (DataRange->FormatSize < sizeof(KSDATARANGE_AUDIO) ||
+            MatchingDataRange->FormatSize < sizeof(KSDATARANGE_AUDIO)) {
+            return STATUS_NO_MATCH;
+        }
 
-        const ULONG required = sizeof(KSDATAFORMAT_WAVEFORMATEX);
+        auto* clientRange = reinterpret_cast<PKSDATARANGE_AUDIO>(DataRange);
+        auto* matchRange  = reinterpret_cast<PKSDATARANGE_AUDIO>(MatchingDataRange);
+
+        if (clientRange->MaximumChannels < OPENA2DP_CHANNELS ||
+            clientRange->MinimumBitsPerSample > OPENA2DP_BITS_PER_SAMPLE ||
+            clientRange->MaximumBitsPerSample < OPENA2DP_BITS_PER_SAMPLE) {
+            return STATUS_NO_MATCH;
+        }
+
+        ULONG minF = (clientRange->MinimumSampleFrequency > matchRange->MinimumSampleFrequency)
+            ? clientRange->MinimumSampleFrequency
+            : matchRange->MinimumSampleFrequency;
+        ULONG maxF = (clientRange->MaximumSampleFrequency < matchRange->MaximumSampleFrequency)
+            ? clientRange->MaximumSampleFrequency
+            : matchRange->MaximumSampleFrequency;
+        if (minF > maxF) {
+            return STATUS_NO_MATCH;
+        }
+
+        ULONG chosenRate = maxF;
+        if (!IsSupportedSampleRate(chosenRate)) {
+            return STATUS_NO_MATCH;
+        }
+
+        const ULONG required = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
         *ResultantFormatLength = required;
         if (OutputBufferLength == 0) {
             return STATUS_BUFFER_OVERFLOW;
@@ -655,19 +745,22 @@ public:
             return STATUS_BUFFER_TOO_SMALL;
         }
 
-        auto* out = static_cast<PKSDATAFORMAT_WAVEFORMATEX>(ResultantFormat);
+        auto* out = static_cast<PKSDATAFORMAT_WAVEFORMATEXTENSIBLE>(ResultantFormat);
         RtlZeroMemory(out, required);
         out->DataFormat.FormatSize = required;
         out->DataFormat.MajorFormat = KSDATAFORMAT_TYPE_AUDIO;
         out->DataFormat.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
         out->DataFormat.Specifier = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
-        out->WaveFormatEx.wFormatTag = WAVE_FORMAT_PCM;
-        out->WaveFormatEx.nChannels = OPENA2DP_CHANNELS;
-        out->WaveFormatEx.nSamplesPerSec = OPENA2DP_SAMPLE_RATE;
-        out->WaveFormatEx.wBitsPerSample = OPENA2DP_BITS_PER_SAMPLE;
-        out->WaveFormatEx.nBlockAlign = OPENA2DP_BLOCK_ALIGN;
-        out->WaveFormatEx.nAvgBytesPerSec = OPENA2DP_BYTES_PER_SEC;
-        out->WaveFormatEx.cbSize = 0;
+        out->WaveFormatExt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        out->WaveFormatExt.Format.nChannels = OPENA2DP_CHANNELS;
+        out->WaveFormatExt.Format.nSamplesPerSec = chosenRate;
+        out->WaveFormatExt.Format.wBitsPerSample = OPENA2DP_BITS_PER_SAMPLE;
+        out->WaveFormatExt.Format.nBlockAlign = OPENA2DP_BLOCK_ALIGN;
+        out->WaveFormatExt.Format.nAvgBytesPerSec = chosenRate * OPENA2DP_BLOCK_ALIGN;
+        out->WaveFormatExt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+        out->WaveFormatExt.Samples.wValidBitsPerSample = OPENA2DP_BITS_PER_SAMPLE;
+        out->WaveFormatExt.dwChannelMask = KSAUDIO_SPEAKER_STEREO;
+        out->WaveFormatExt.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
         return STATUS_SUCCESS;
     }
 
@@ -1161,6 +1254,7 @@ extern "C" NTSTATUS DriverEntry(
     _In_ PUNICODE_STRING RegistryPath
 ) {
     RtlZeroMemory(&g_Ring, sizeof(g_Ring));
+    g_Ring.SampleRateHz = OPENA2DP_DEFAULT_RATE;
     KeInitializeSpinLock(&g_Ring.Lock);
     KeInitializeEvent(&g_Ring.DataEvent, SynchronizationEvent, FALSE);
 

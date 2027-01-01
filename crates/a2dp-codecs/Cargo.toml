@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 a2dp-ipc = { path = "../a2dp-ipc" }
+rusty-opus = "1.2"
 
 [build-dependencies]
 cc = "1.2"

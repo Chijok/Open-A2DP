@@ -179,7 +179,7 @@ function Get-A2dpHeadphones {
         $avrcp = @()
         if ($mac) {
             $avrcp = @($allBt | Where-Object {
-                ($_.InstanceId -like 'BTHENUM\{0000110C-*' -or $_.InstanceId -like 'BTHENUM\{0000110E-*') -and
+                ($_.InstanceId -like 'BTHENUM\{0000110C-*' -or $_.InstanceId -like 'BTHENUM\{0000110E-*' -or $_.InstanceId -like 'BTHENUM\{0000110F-*') -and
                 ($_.InstanceId -like "*$mac*")
             })
         }

@@ -4,23 +4,31 @@ version = 4
 
 [[package]]
 name = "a2dp-codecs"
-version = "0.28.1-beta.1"
+version = "0.31.3"
 dependencies = [
  "a2dp-ipc",
  "cc",
+ "rusty-opus",
 ]
 
 [[package]]
 name = "a2dp-core"
-version = "0.28.1-beta.1"
+version = "0.31.3"
 dependencies = [
  "a2dp-ipc",
  "thiserror 2.0.21",
 ]
 
 [[package]]
+name = "a2dp-installer"
+version = "0.31.3"
+dependencies = [
+ "eframe",
+]
+
+[[package]]
 name = "a2dp-ipc"
-version = "0.28.1-beta.1"
+version = "0.31.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -42,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "a2dp-ui"
-version = "0.28.1-beta.1"
+version = "0.31.3"
 dependencies = [
  "a2dp-ipc",
  "eframe",
@@ -2591,6 +2599,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty-opus"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9d452eee1affa04f1a1ab04e9fc935828840df463117af591f5230b8dde57dd"
 
 [[package]]
 name = "same-file"

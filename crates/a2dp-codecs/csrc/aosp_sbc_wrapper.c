@@ -47,9 +47,12 @@ void* opena2dp_sbc_create(int sample_rate_hz, int channel_mode, int bitrate_kbps
     ctx->params.s16NumOfBlocks = 16;
     ctx->params.s16AllocationMethod = SBC_LOUDNESS;
 
-    /* SBC_Encoder_Init derives s16BitPool from u16BitRate; default 345 kbps -> bitpool 53 @ 48 kHz */
-    if (bitrate_kbps < 128) bitrate_kbps = 328;
-    if (bitrate_kbps > 350) bitrate_kbps = 345;
+    /* SBC_Encoder_Init derives s16BitPool from u16BitRate.
+     * Standard Joint Stereo/Stereo caps at 345 kbps (bitpool 53 @ 48 kHz).
+     * SBC XQ (SBC_DUAL) supports 452-551 kbps (bitpool 38-47 @ 48 kHz, still <= 53 A2DP max!). */
+    int max_kbps = (ctx->params.s16ChannelMode == SBC_DUAL) ? 551 : 345;
+    if (bitrate_kbps < 128) bitrate_kbps = (ctx->params.s16ChannelMode == SBC_DUAL) ? 452 : 328;
+    if (bitrate_kbps > max_kbps) bitrate_kbps = max_kbps;
     ctx->params.u16BitRate = (uint16_t)bitrate_kbps;
     ctx->params.s16BitPool = 53;
 

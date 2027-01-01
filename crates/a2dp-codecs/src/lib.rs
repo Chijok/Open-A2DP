@@ -2,7 +2,9 @@
 //! - Qualcomm AOSP `encoder_for_aptx` (aptX)
 //! - Qualcomm AOSP `encoder_for_aptxhd` (aptX HD)
 //! - Sony / AOSP `libldac` (LDAC)
-//! - AOSP `embdrv/sbc` (SBC universal fallback)
+//! - AOSP `embdrv/sbc` (SBC / SBC XQ)
+//! - Pure-Rust `rusty-opus` (RFC 6716 Opus, BSD-3-Clause)
+//! - Portable C99 AOSP `lhdcv5` (LHDC v5, Apache-2.0)
 
 use a2dp_ipc::{ChannelMode, Codec, SamplingFrequency};
 
@@ -34,10 +36,12 @@ pub trait AudioEncoder: Send {
 
 pub fn has_native_encoder(codec: Codec) -> bool {
     match codec {
-        Codec::AptX => cfg!(have_aosp_aptx),
+        Codec::AptX | Codec::AptXll => cfg!(have_aosp_aptx),
         Codec::AptXhd => cfg!(have_aosp_aptxhd),
         Codec::LDAC => cfg!(have_ldac),
-        Codec::SBC => cfg!(have_aosp_sbc),
+        Codec::SBC | Codec::SbcXq => cfg!(have_aosp_sbc),
+        Codec::LHDC => cfg!(have_lhdcv5),
+        Codec::Opus => true,
         _ => false,
     }
 }
@@ -52,6 +56,9 @@ pub fn linked_native_backends() -> Vec<&'static str> {
     list.push("AOSP libldac (Apache-2.0)");
     #[cfg(have_aosp_sbc)]
     list.push("AOSP embdrv/sbc (Apache-2.0)");
+    list.push("rusty-opus RFC 6716 (BSD-3-Clause)");
+    #[cfg(have_lhdcv5)]
+    list.push("AOSP LHDC v5 C99 (Apache-2.0)");
     if list.is_empty() {
         list.push("stub-only (run scripts/fetch_aosp_aptx.ps1 and init third_party/ldacBT)");
     }
@@ -279,6 +286,7 @@ mod libldac_ffi {
 
     pub struct LibLdacEncoder {
         handle: *mut LdacBtHandle,
+        lsu_frames: usize,
         pcm_accum: Vec<i16>,
         stream_buf: [u8; LDACBT_MAX_NBYTES],
     }
@@ -327,9 +335,14 @@ mod libldac_ffi {
                 return Err(format!("ldacBT_init_handle_encode failed (rc={rc}, err=0x{err:X})"));
             }
 
+            let lsu_frames = match cfg.sample_rate {
+                SamplingFrequency::Khz88_2 | SamplingFrequency::Khz96 => LDACBT_ENC_LSU * 2,
+                _ => LDACBT_ENC_LSU,
+            };
             Ok(Self {
                 handle,
-                pcm_accum: Vec::with_capacity(LDACBT_ENC_LSU * 4),
+                lsu_frames,
+                pcm_accum: Vec::with_capacity(lsu_frames * 4),
                 stream_buf: [0u8; LDACBT_MAX_NBYTES],
             })
         }
@@ -394,13 +407,13 @@ mod libldac_ffi {
 
         fn encode_packets_i16(&mut self, pcm: &[i16], packets: &mut Vec<Vec<u8>>) -> Result<(), String> {
             self.pcm_accum.extend_from_slice(pcm);
-            let step = LDACBT_ENC_LSU * 2;
+            let step = self.lsu_frames * 2;
             let mut offset = 0;
             while self.pcm_accum.len() - offset >= step {
                 let block = &self.pcm_accum[offset..offset + step];
-                let mut owned = [0i16; LDACBT_ENC_LSU * 2];
-                owned.copy_from_slice(block);
-                if let Some(pkt) = self.encode_lsu_block(&owned)? {
+                let mut owned = [0i16; LDACBT_ENC_LSU * 4];
+                owned[..step].copy_from_slice(block);
+                if let Some(pkt) = self.encode_lsu_block(&owned[..step])? {
                     packets.push(pkt);
                 }
                 offset += step;
@@ -433,6 +446,7 @@ mod aosp_sbc_ffi {
 
     pub struct AospSbcEncoder {
         handle: *mut c_void,
+        codec: Codec,
         pcm_accum: Vec<i16>,
         frame_buf: Vec<u8>,
         frame_count: u8,
@@ -443,17 +457,22 @@ mod aosp_sbc_ffi {
     impl AospSbcEncoder {
         pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
             let sf = cfg.sample_rate.hz() as c_int;
-            let cm = match cfg.channel_mode {
-                ChannelMode::Mono => 0,
-                ChannelMode::DualChannel => 1,
-                ChannelMode::Stereo => 2,
-                ChannelMode::JointStereo => 3,
-            };
-            // Pass target bitrate in kbps (SBC_Encoder_Init computes s16BitPool from u16BitRate; 345 kbps -> bitpool 53 @ 48 kHz)
-            let target_kbps: c_int = if cfg.bitrate_kbps >= 128 {
-                cfg.bitrate_kbps.min(345) as c_int
+            let is_xq = cfg.codec == Codec::SbcXq;
+            let cm = if is_xq {
+                1 // SBC_DUAL for SBC XQ (452-551 kbps)
             } else {
-                345
+                match cfg.channel_mode {
+                    ChannelMode::Mono => 0,
+                    ChannelMode::DualChannel => 1,
+                    ChannelMode::Stereo => 2,
+                    ChannelMode::JointStereo => 3,
+                }
+            };
+            let max_kbps = if is_xq || cm == 1 { 551 } else { 345 };
+            let target_kbps: c_int = if cfg.bitrate_kbps >= 128 {
+                cfg.bitrate_kbps.min(max_kbps) as c_int
+            } else {
+                max_kbps as c_int
             };
             let handle = unsafe { opena2dp_sbc_create(sf, cm, target_kbps) };
             if handle.is_null() {
@@ -461,8 +480,9 @@ mod aosp_sbc_ffi {
             }
             Ok(Self {
                 handle,
+                codec: cfg.codec,
                 pcm_accum: Vec::with_capacity(SBC_FRAME_STEREO_SAMPLES * 4),
-                frame_buf: Vec::with_capacity(1 + SBC_FRAMES_PER_RTP_PACKET * 128),
+                frame_buf: Vec::with_capacity(1 + SBC_FRAMES_PER_RTP_PACKET * 160),
                 frame_count: 0,
             })
         }
@@ -482,7 +502,7 @@ mod aosp_sbc_ffi {
         }
 
         fn codec(&self) -> Codec {
-            Codec::SBC
+            self.codec
         }
 
         fn encode_pcm_i16(&mut self, pcm: &[i16], out: &mut Vec<u8>) -> Result<usize, String> {
@@ -538,6 +558,209 @@ mod aosp_sbc_ffi {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// 5. Pure-Rust RFC 6716 Opus Encoder (BSD-3-Clause, Google A2DP Opus)
+// ---------------------------------------------------------------------------
+mod rusty_opus_enc {
+    use super::*;
+    use rusty_opus::{Application, OpusEncoder};
+
+    const OPUS_SAMPLE_RATE: i32 = 48_000;
+    const OPUS_FRAME_SAMPLES: usize = 960; // 20 ms @ 48 kHz
+
+    pub struct RustyOpusEncoder {
+        encoder: OpusEncoder,
+        channels: usize,
+        pending_f32: Vec<f32>,
+    }
+
+    impl RustyOpusEncoder {
+        pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+            let channels: usize = match cfg.channel_mode {
+                ChannelMode::Mono => 1,
+                _ => 2,
+            };
+            let mut encoder = OpusEncoder::new(OPUS_SAMPLE_RATE, channels, Application::Audio)
+                .map_err(|e| format!("rusty_opus OpusEncoder::new failed: {e:?}"))?;
+            let bps = (cfg.bitrate_kbps.clamp(64, 510) * 1000) as i32;
+            encoder.bitrate_bps = bps;
+            Ok(Self {
+                encoder,
+                channels,
+                pending_f32: Vec::with_capacity(OPUS_FRAME_SAMPLES * channels * 2),
+            })
+        }
+    }
+
+    impl AudioEncoder for RustyOpusEncoder {
+        fn backend_name(&self) -> &'static str {
+            "rusty-opus RFC 6716 (BSD-3-Clause)"
+        }
+
+        fn codec(&self) -> Codec {
+            Codec::Opus
+        }
+
+        fn encode_pcm_i16(&mut self, pcm: &[i16], out: &mut Vec<u8>) -> Result<usize, String> {
+            let mut pkts = Vec::new();
+            self.encode_packets_i16(pcm, &mut pkts)?;
+            out.clear();
+            if let Some(first) = pkts.into_iter().next() {
+                out.extend_from_slice(&first);
+            }
+            Ok(out.len())
+        }
+
+        fn encode_packets_i16(&mut self, pcm: &[i16], packets: &mut Vec<Vec<u8>>) -> Result<(), String> {
+            if self.channels == 1 {
+                for pair in pcm.chunks_exact(2) {
+                    let mono = (pair[0] as f32 + pair[1] as f32) * (0.5 / 32768.0);
+                    self.pending_f32.push(mono);
+                }
+            } else {
+                for &s in pcm {
+                    self.pending_f32.push(s as f32 * (1.0 / 32768.0));
+                }
+            }
+
+            let frame_floats = OPUS_FRAME_SAMPLES * self.channels;
+            let mut scratch = [0u8; 1500];
+            while self.pending_f32.len() >= frame_floats {
+                let len = self
+                    .encoder
+                    .encode(&self.pending_f32[..frame_floats], OPUS_FRAME_SAMPLES, &mut scratch)
+                    .map_err(|e| format!("rusty_opus encode failed: {e:?}"))?;
+                self.pending_f32.drain(..frame_floats);
+                if len > 0 {
+                    packets.push(scratch[..len].to_vec());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Portable C99 AOSP LHDC v5 Encoder (Apache-2.0)
+// ---------------------------------------------------------------------------
+#[cfg(have_lhdcv5)]
+mod lhdcv5_ffi {
+    use super::*;
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn opena2dp_lhdcv5_create(
+            sample_rate_hz: u32,
+            bitrate_kbps: u32,
+            mtu: u32,
+            out_block_samples: *mut u32,
+        ) -> *mut c_void;
+        fn opena2dp_lhdcv5_encode(
+            handle: *mut c_void,
+            pcm_stereo: *const i16,
+            block_samples: u32,
+            out_buf: *mut u8,
+            out_cap: u32,
+            out_written: *mut u32,
+            out_frames: *mut u32,
+        ) -> i32;
+        fn opena2dp_lhdcv5_destroy(handle: *mut c_void);
+    }
+
+    pub struct LhdcV5Encoder {
+        handle: *mut c_void,
+        block_samples: usize,
+        pending_i16: Vec<i16>,
+    }
+
+    unsafe impl Send for LhdcV5Encoder {}
+
+    impl Drop for LhdcV5Encoder {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { opena2dp_lhdcv5_destroy(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl LhdcV5Encoder {
+        pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+            let rate = match cfg.sample_rate {
+                SamplingFrequency::Khz44_1 => 44_100,
+                SamplingFrequency::Khz96 => 96_000,
+                _ => 48_000,
+            };
+            let mut block_samples: u32 = 0;
+            let handle = unsafe {
+                opena2dp_lhdcv5_create(rate, cfg.bitrate_kbps, 660, &mut block_samples)
+            };
+            if handle.is_null() || block_samples == 0 {
+                return Err(format!(
+                    "opena2dp_lhdcv5_create failed (rate={rate}, bitrate={} kbps)",
+                    cfg.bitrate_kbps
+                ));
+            }
+            Ok(Self {
+                handle,
+                block_samples: block_samples as usize,
+                pending_i16: Vec::with_capacity(block_samples as usize * 4),
+            })
+        }
+    }
+
+    impl AudioEncoder for LhdcV5Encoder {
+        fn backend_name(&self) -> &'static str {
+            "AOSP LHDC v5 C99 (Apache-2.0)"
+        }
+
+        fn codec(&self) -> Codec {
+            Codec::LHDC
+        }
+
+        fn encode_pcm_i16(&mut self, pcm: &[i16], out: &mut Vec<u8>) -> Result<usize, String> {
+            let mut pkts = Vec::new();
+            self.encode_packets_i16(pcm, &mut pkts)?;
+            out.clear();
+            if let Some(first) = pkts.into_iter().next() {
+                out.extend_from_slice(&first);
+            }
+            Ok(out.len())
+        }
+
+        fn encode_packets_i16(&mut self, pcm: &[i16], packets: &mut Vec<Vec<u8>>) -> Result<(), String> {
+            self.pending_i16.extend_from_slice(pcm);
+            let frame_i16 = self.block_samples * 2;
+            let mut out_buf = [0u8; 4096];
+
+            while self.pending_i16.len() >= frame_i16 {
+                let mut written: u32 = 0;
+                let mut frames: u32 = 0;
+                let rc = unsafe {
+                    opena2dp_lhdcv5_encode(
+                        self.handle,
+                        self.pending_i16.as_ptr(),
+                        self.block_samples as u32,
+                        out_buf.as_mut_ptr(),
+                        out_buf.len() as u32,
+                        &mut written,
+                        &mut frames,
+                    )
+                };
+                self.pending_i16.drain(..frame_i16);
+                if rc < 0 {
+                    return Err(format!("opena2dp_lhdcv5_encode failed with code {rc}"));
+                }
+                if written > 0 {
+                    packets.push(out_buf[..written as usize].to_vec());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fallback stub encoder (keeps builds clean before C libraries are fetched)
 // ---------------------------------------------------------------------------
@@ -567,13 +790,16 @@ impl AudioEncoder for StubEncoder {
 pub fn create_encoder(cfg: EncoderConfig) -> Result<Box<dyn AudioEncoder>, String> {
     match cfg.codec {
         #[cfg(have_aosp_aptx)]
-        Codec::AptX => return Ok(Box::new(aosp_aptx_ffi::AospAptxEncoder::new()?)),
+        Codec::AptX | Codec::AptXll => return Ok(Box::new(aosp_aptx_ffi::AospAptxEncoder::new()?)),
         #[cfg(have_aosp_aptxhd)]
         Codec::AptXhd => return Ok(Box::new(aosp_aptxhd_ffi::AospAptxHdEncoder::new()?)),
         #[cfg(have_ldac)]
         Codec::LDAC => return Ok(Box::new(libldac_ffi::LibLdacEncoder::new(&cfg)?)),
         #[cfg(have_aosp_sbc)]
-        Codec::SBC => return Ok(Box::new(aosp_sbc_ffi::AospSbcEncoder::new(&cfg)?)),
+        Codec::SBC | Codec::SbcXq => return Ok(Box::new(aosp_sbc_ffi::AospSbcEncoder::new(&cfg)?)),
+        Codec::Opus => return Ok(Box::new(rusty_opus_enc::RustyOpusEncoder::new(&cfg)?)),
+        #[cfg(have_lhdcv5)]
+        Codec::LHDC => return Ok(Box::new(lhdcv5_ffi::LhdcV5Encoder::new(&cfg)?)),
         _ => {}
     }
 
@@ -672,5 +898,36 @@ mod tests {
                 packets[0].len()
             );
         }
+    }
+
+    #[test]
+    fn encodes_opus_48khz_stream() {
+        let mut enc = create_encoder(EncoderConfig {
+            codec: Codec::Opus,
+            sample_rate: SamplingFrequency::Khz48,
+            channel_mode: ChannelMode::Stereo,
+            bitrate_kbps: 256,
+        })
+        .unwrap();
+        let pcm = vec![1024i16; 960 * 2]; // 20 ms stereo @ 48 kHz
+        let mut packets = Vec::new();
+        enc.encode_packets_i16(&pcm, &mut packets).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].len() > 10);
+    }
+
+    #[test]
+    fn encodes_lhdcv5_48khz_stream() {
+        let mut enc = create_encoder(EncoderConfig {
+            codec: Codec::LHDC,
+            sample_rate: SamplingFrequency::Khz48,
+            channel_mode: ChannelMode::Stereo,
+            bitrate_kbps: 400,
+        })
+        .unwrap();
+        let pcm = vec![1024i16; 240 * 2 * 8]; // 40 ms stereo @ 48 kHz
+        let mut packets = Vec::new();
+        enc.encode_packets_i16(&pcm, &mut packets).unwrap();
+        assert!(!packets.is_empty());
     }
 }

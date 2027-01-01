@@ -16,6 +16,8 @@ typedef struct _OPENA2DP_PCM_READ_REQ {
 
 typedef struct _OPENA2DP_PCM_READ_RESP {
     ULONG BytesRead;
+    // Bit 0: StreamRunning (1 = running, 0 = stopped)
+    // Bits 8..31: Active WaveRT capture sample rate in Hz (44100 / 48000 / 88200 / 96000)
     ULONG StreamRunning;
     UCHAR Data[OPENA2DP_MAX_PCM_CHUNK];
 } OPENA2DP_PCM_READ_RESP, *POPENA2DP_PCM_READ_RESP;

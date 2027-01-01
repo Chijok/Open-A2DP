@@ -116,6 +116,9 @@ impl AvdtpSession {
                     if let Some(codec) = parse_media_codec_from_caps(&cap_resp) {
                         info!("Discovered sink SEID={} -> {}", ep.seid, codec.display_name());
                         self.codec_seids.entry(codec).or_insert(ep.seid);
+                        if codec == Codec::SBC {
+                            self.codec_seids.entry(Codec::SbcXq).or_insert(ep.seid);
+                        }
                     }
                 }
                 Err(e) => warn!("GET_ALL_CAPABILITIES failed for SEID={}: {e}", ep.seid),
@@ -125,7 +128,17 @@ impl AvdtpSession {
     }
 
     pub fn supported_codecs(&self) -> Vec<Codec> {
-        let order = [Codec::SBC, Codec::AAC, Codec::AptX, Codec::AptXhd, Codec::LDAC];
+        let order = [
+            Codec::SBC,
+            Codec::SbcXq,
+            Codec::AAC,
+            Codec::AptX,
+            Codec::AptXll,
+            Codec::AptXhd,
+            Codec::LDAC,
+            Codec::LHDC,
+            Codec::Opus,
+        ];
         let mut out: Vec<Codec> = order
             .into_iter()
             .filter(|c| self.codec_seids.contains_key(c))

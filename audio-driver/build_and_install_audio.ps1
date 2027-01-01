@@ -106,9 +106,7 @@ foreach ($dev in $oldChildren) {
 # 4. Install or update ROOT\OPENA2DP_AUDIO device node (no devcon.exe needed)
 Write-Host "[6/6] Installing/updating ROOT\OPENA2DP_AUDIO..." -ForegroundColor Cyan
 
-$existing = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\MEDIA\*' -and $_.FriendlyName -like '*OpenA2DP Audio*' }
-if (-not $existing) {
-    Add-Type -TypeDefinition @"
+Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 
@@ -145,7 +143,7 @@ public static class RootDeviceInstaller {
     private static extern bool UpdateDriverForPlugAndPlayDevicesW(
         IntPtr hwndParent, string HardwareId, string FullInfPath, uint InstallFlags, out bool bRebootRequired);
 
-    public static void InstallRootDevice(string hwId, string infPath) {
+    public static bool InstallRootDevice(string hwId, string infPath) {
         Guid cls = MEDIA_CLASS;
         IntPtr set = SetupDiCreateDeviceInfoList(ref cls, IntPtr.Zero);
         if (set == new IntPtr(-1)) throw new Exception("SetupDiCreateDeviceInfoList failed: " + Marshal.GetLastWin32Error());
@@ -165,18 +163,54 @@ public static class RootDeviceInstaller {
             SetupDiDestroyDeviceInfoList(set);
         }
 
+        return ForceUpdateDriver(hwId, infPath);
+    }
+
+    public static bool ForceUpdateDriver(string hwId, string infPath) {
         bool reboot;
         if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, hwId, infPath, 1 /* INSTALLFLAG_FORCE */, out reboot)) {
             throw new Exception("UpdateDriverForPlugAndPlayDevicesW failed: " + Marshal.GetLastWin32Error());
         }
+        return reboot;
     }
 }
 "@
-    [RootDeviceInstaller]::InstallRootDevice('ROOT\OPENA2DP_AUDIO', $infDest)
-} else {
-    pnputil /add-driver "$infDest" /install
+
+$existing = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\MEDIA\*' -and $_.FriendlyName -like '*OpenA2DP Audio*' }
+$rebootRequired = $false
+$audioWasRunning = (Get-Service -Name AudioSrv -ErrorAction SilentlyContinue).Status -eq 'Running'
+try {
+    if ($audioWasRunning) {
+        Write-Host "Temporarily stopping AudioSrv to release OpenA2dpAudio.sys..." -ForegroundColor Cyan
+        Stop-Service -Name AudioSrv -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+    }
+    if (-not $existing) {
+        $rebootRequired = [RootDeviceInstaller]::InstallRootDevice('ROOT\OPENA2DP_AUDIO', $infDest)
+    } else {
+        pnputil /add-driver "$infDest" /install | Out-Host
+        $rebootRequired = [RootDeviceInstaller]::ForceUpdateDriver('ROOT\OPENA2DP_AUDIO', $infDest)
+    }
+} finally {
+    if ($audioWasRunning) {
+        Start-Service -Name AudioEndpointBuilder -ErrorAction SilentlyContinue
+        Start-Service -Name AudioSrv -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 800
+    }
+}
+
+if ($rebootRequired) {
+    Write-Host "WARNING: Windows requires a reboot to finish loading the updated OpenA2dpAudio.sys!" -ForegroundColor Yellow
 }
 
 Write-Host ""
-Write-Host "Checking OpenA2DP Audio status..." -ForegroundColor Cyan
-Get-PnpDevice -FriendlyName "*OpenA2DP*" | Format-Table FriendlyName, Status, Problem, InstanceId -AutoSize
+Write-Host "Checking OpenA2DP Audio status & driver version..." -ForegroundColor Cyan
+Get-PnpDevice -FriendlyName "*OpenA2DP*" | ForEach-Object {
+    $ver = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+    [PSCustomObject]@{
+        FriendlyName  = $_.FriendlyName
+        Status        = $_.Status
+        DriverVersion = $ver
+        InstanceId    = $_.InstanceId
+    }
+} | Format-Table -AutoSize
