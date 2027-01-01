@@ -31,12 +31,13 @@ const APTX_HD_CHUNK_STEREO_FRAMES: usize = 432;
 /// 2 * 128 LDAC LSU frames = 256 stereo frames (5.33 ms @ 48 kHz) -> exact 1 HQ packet (673 B <= 2-DH5 679 B),
 /// eliminating uneven 1/2-packet burst pacing caused by non-LSU-aligned 480-frame reads.
 const LDAC_CHUNK_STEREO_FRAMES: usize = 256;
-/// ~108 ms (aptX HD @ 9 ms) / ~120 ms (480-frame codecs @ 10 ms) drop-oldest shock absorber.
-const CAPTURE_QUEUE_CHUNKS: usize = 12;
+/// ~235 ms (aptX HD @ 9.8 ms) / ~240 ms (480-frame codecs @ 10 ms) drop-oldest shock absorber
+/// to absorb brief 2.4 GHz RF / Multipoint L2CAP TX stalls without dropping audio chunks.
+const CAPTURE_QUEUE_CHUNKS: usize = 24;
 /// Max chunks retained immediately after AVDTP_START handshake completes (~18 ms).
 const POST_START_MAX_QUEUED_CHUNKS: usize = 2;
 /// Log a warning whenever a single synchronous L2CAP media send blocks at or above this threshold.
-const SLOW_L2CAP_SEND_WARN_MS: u128 = 40;
+const SLOW_L2CAP_SEND_WARN_MS: u128 = 65;
 const IDLE_SUSPEND_SECS: u64 = 2;
 const MAX_START_REJECTS_BEFORE_RECONF: u32 = 4;
 
